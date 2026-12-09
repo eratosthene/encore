@@ -1,8 +1,7 @@
 # AirPlay 2 output via airpipe, supervised by s6 against the container's PipeWire
 
 Operators want Soloist's audio on Roku TVs and other AirPlay 2 speakers, in sync with a
-delayed local output. A spike (`docs/research/roku-audio-options.md`, "Spike result:
-airpipe") compared a custom Roku channel over Icecast with [airpipe](https://github.com/kushuh/airpipe)
+delayed local output. A spike compared a custom Roku channel over Icecast with [airpipe](https://github.com/kushuh/airpipe)
 (Rust, Apache-2.0/MIT, a PipeWire `Audio/Sink` that plays to AirPlay 2 speakers). The
 channel drifted (~0.2 ms/s) and varied between starts. airpipe held ~1100 ms behind the
 jack with no measurable drift over 10 minutes and recovered by itself after pauses and
