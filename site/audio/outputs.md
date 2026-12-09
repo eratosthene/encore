@@ -78,7 +78,7 @@ older AirPlay 1 receivers and Rokus without AirPlay 2 don't show up.
 3. Switch the speaker on. Several speakers can be on at once and play in sync.
 4. Switch on the **AirPlay** output in the list above it.
 
-All AirPlay speakers share that one output, so they share one **Delay**. AirPlay plays about
+All AirPlay speakers share that one output, so they share one **Delay**. Each switched-on speaker also has its own **Delay (ms)** (-1000 to 1000) to line it up with the other AirPlay speakers; it applies when that speaker next reconnects. AirPlay plays about
 1.1 seconds late (the **Balanced** setting), so to line a hardware output up with it, give that
 output a Delay of about 1100 ms and adjust by ear. Keep **Keep speakers connected between songs**
 on, or the first second after every pause is cut off.

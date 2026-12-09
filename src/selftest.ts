@@ -55,7 +55,7 @@ import {
 } from "./pipewire.js";
 import { reconnectLoop } from "./reconnect.js";
 import {
-  AirpipeError, getAirplayView, setSpeakerActive, setAirplaySettings, forgetSpeaker, startPairing, submitPin,
+  AirpipeError, getAirplayView, setSpeakerActive, setSpeakerOffset, setAirplaySettings, forgetSpeaker, startPairing, submitPin,
   cancelAirplayPairing, pairingInProgress, mergeSpeakers, parseFound, parseSettings, resetAirpipeAvailability,
   type AirpipeRunner, type AirpipeSpawner,
 } from "./airpipe.js";
@@ -4599,7 +4599,7 @@ function fakeAirpipe(speakers: string[], opts: { list?: string; available?: bool
     const [c] = args;
     if (c === "--version") { if (opts.available === false) throw new Error("not found"); return "airpipe 0.4.2"; }
     if (c === "list") return opts.list ?? AP_LIST;
-    if (c === "config" && args[1] === "--json") return JSON.stringify({ api: 1, config: { output: { speakers: [...speakers] }, audio: { latency: "robust", idle_timeout_secs: 0 } } });
+    if (c === "config" && args[1] === "--json") return JSON.stringify({ api: 1, config: { output: { speakers: [...speakers] }, audio: { latency: "robust", idle_timeout_secs: 0 } }, devices: [{ id: "AA", name: "Office Roku", latency_offset_ms: 120, paired: true }] });
     if (c === "status") return JSON.stringify({ running: speakers.length > 0, speakers: speakers.map((n) => ({ name: n, state: "streaming", last_error: null })) });
     if (c === "add") speakers.push(args[2]);
     if (c === "remove") speakers.splice(speakers.findIndex((n) => n === args[2]), 1);
@@ -4687,6 +4687,22 @@ await test("airpipe: settings validate, clear latency_ms, and restart", async ()
     await assert.rejects(setAirplaySettings({ latency: "fast" }, f.run, f.restart), (e: AirpipeError) => e.kind === "bad-request");
     await assert.rejects(setAirplaySettings({ idleTimeoutSecs: -1 }, f.run, f.restart), (e: AirpipeError) => e.kind === "bad-request");
     await assert.rejects(setAirplaySettings({ idleTimeoutSecs: "5" }, f.run, f.restart), (e: AirpipeError) => e.kind === "bad-request");
+  });
+});
+
+
+await test("airpipe: per-speaker delay is read from devices and set via set-speaker (validated)", async () => {
+  await withDocker(async () => {
+    const f = fakeAirpipe(["Office Roku"]);
+    const v = await getAirplayView(f.run);
+    assert.equal(v.speakers.find((s) => s.name === "Office Roku")?.latencyOffsetMs, 120);
+    assert.equal(v.speakers.find((s) => s.name === "Den Roku")?.latencyOffsetMs, 0, "unknown speaker defaults to 0");
+    await setSpeakerOffset("Office Roku", -40, f.run);
+    assert.deepEqual(f.calls.at(-1), ["config", "set-speaker", "--", "Office Roku", "latency_offset_ms", "-40"]);
+    for (const bad of [1001, -1001, 1.5, "10", NaN]) {
+      await assert.rejects(setSpeakerOffset("Office Roku", bad, f.run), (e: AirpipeError) => e.kind === "bad-request", String(bad));
+    }
+    await assert.rejects(setSpeakerOffset("", 10, f.run), (e: AirpipeError) => e.kind === "bad-request");
   });
 });
 

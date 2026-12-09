@@ -124,6 +124,7 @@ export interface AirplaySpeaker {
   needsPairing: boolean;
   needsPassword: boolean;
   active: boolean; // in airpipe's speaker list: the AirPlay sink plays to it
+  latencyOffsetMs: number; // per-speaker delay (-1000..1000) to line it up with the others
   state: string | null; // airpipe's own state: idle, connecting, streaming, retrying, in-use
   lastError: string | null;
 }

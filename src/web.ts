@@ -31,6 +31,7 @@ import {
   getAirplayView,
   setAirplaySettings,
   setSpeakerActive,
+  setSpeakerOffset,
   startPairing,
   submitPin,
 } from "./airpipe.js";
@@ -308,6 +309,7 @@ const AIRPLAY_STATUS: Record<AirpipeErrorKind, number> = {
 type AirplayAction = (body: Record<string, unknown>) => Promise<unknown>;
 const AIRPLAY_ACTIONS: Record<string, AirplayAction> = {
   "/api/airplay/speaker": (b) => setSpeakerActive(b.name, b.active),
+  "/api/airplay/speaker/offset": (b) => setSpeakerOffset(b.name, b.latencyOffsetMs),
   "/api/airplay/settings": (b) => setAirplaySettings({ latency: b.latency, idleTimeoutSecs: b.idleTimeoutSecs }),
   "/api/airplay/forget": (b) => forgetSpeaker(b.name),
   "/api/airplay/pair": (b) => startPairing(b.name, b.password),

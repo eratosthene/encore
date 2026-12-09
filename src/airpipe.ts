@@ -113,7 +113,10 @@ export interface AirpipeSettings {
   latency: AirplayLatency;
   latencyMs: number | null;
   idleTimeoutSecs: number;
+  offsets: Record<string, number>; // per-speaker latency_offset_ms, keyed by lower-cased name
 }
+
+export const MAX_OFFSET_MS = 1000;
 
 export function parseSettings(text: string): AirpipeSettings {
   // `airpipe config --json` wraps the settings: {api, config_file, config: {output, audio, ...}}.
@@ -125,6 +128,11 @@ export function parseSettings(text: string): AirpipeSettings {
     latency: LATENCIES.includes(lat) ? lat : "balanced",
     latencyMs: typeof j?.audio?.latency_ms === "number" ? j.audio.latency_ms : null,
     idleTimeoutSecs: typeof j?.audio?.idle_timeout_secs === "number" ? j.audio.idle_timeout_secs : 30,
+    offsets: Object.fromEntries(
+      (Array.isArray(raw?.devices) ? raw.devices : [])
+        .filter((d: any) => typeof d?.name === "string" && typeof d?.latency_offset_ms === "number")
+        .map((d: any) => [d.name.toLowerCase(), d.latency_offset_ms]),
+    ),
   };
 }
 
@@ -157,6 +165,7 @@ export function mergeSpeakers(
       id: f.id, name: f.name, model: f.model, found: true,
       paired: f.paired, needsPairing: f.needsPairing && !f.paired, needsPassword: f.needsPassword,
       active: settings.speakers.some((n) => sameName(n, f.name)),
+      latencyOffsetMs: settings.offsets[f.name.toLowerCase()] ?? 0,
       state: st?.state ?? null, lastError: st?.lastError ?? null,
     };
   });
@@ -165,7 +174,7 @@ export function mergeSpeakers(
     const st = status.speakers.find((s) => sameName(s.name, n));
     out.push({
       id: n, name: n, model: "", found: false, paired: false, needsPairing: false, needsPassword: false,
-      active: true, state: st?.state ?? null, lastError: st?.lastError ?? null,
+      active: true, latencyOffsetMs: settings.offsets[n.toLowerCase()] ?? 0, state: st?.state ?? null, lastError: st?.lastError ?? null,
     });
   }
   return out;
@@ -178,7 +187,7 @@ export async function getAirplayView(run: AirpipeRunner = defaultRun): Promise<A
   const [list, cfg, status] = await Promise.allSettled([
     run(["list", "--json"]), run(["config", "--json"]), run(["status", "--json"]),
   ]);
-  const settings = cfg.status === "fulfilled" ? parseSettings(cfg.value) : { speakers: [], latency: "balanced" as const, latencyMs: null, idleTimeoutSecs: 30 };
+  const settings = cfg.status === "fulfilled" ? parseSettings(cfg.value) : { speakers: [], latency: "balanced" as const, latencyMs: null, idleTimeoutSecs: 30, offsets: {} };
   const st = status.status === "fulfilled" ? parseStatus(status.value) : { running: false, speakers: [] };
   let found: Found[] = [];
   let unresponsive: string[] = [];
@@ -236,6 +245,23 @@ export async function setAirplaySettings(
   if (ops.length === 0) return;
   for (const args of ops) await run(args);
   await restart();
+}
+
+// Per-speaker delay (airpipe's latency_offset_ms) to line this speaker up with the others
+// in the group. airpipe applies it at the speaker's next connection, so it is saved now
+// and takes effect after the next pause/reconnect (or a service restart, which we do not
+// force here: it would drop the whole group).
+export async function setSpeakerOffset(
+  name: unknown,
+  ms: unknown,
+  run: AirpipeRunner = defaultRun,
+): Promise<void> {
+  if (typeof name !== "string" || !name.trim()) throw new AirpipeError("bad-request", "speaker name required");
+  if (typeof ms !== "number" || !Number.isInteger(ms) || ms < -MAX_OFFSET_MS || ms > MAX_OFFSET_MS) {
+    throw new AirpipeError("bad-request", `delay must be a whole number from -${MAX_OFFSET_MS} to ${MAX_OFFSET_MS} ms`);
+  }
+  if (!(await airpipeAvailable(run))) throw new AirpipeError("unavailable", "AirPlay isn't available in this install");
+  await run(["config", "set-speaker", "--", name, "latency_offset_ms", String(ms)]);
 }
 
 export async function forgetSpeaker(

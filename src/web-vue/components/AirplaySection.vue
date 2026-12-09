@@ -108,6 +108,17 @@ async function confirmForget() {
   if (res.ok) emit("active-changed", speakers.value.filter((x) => x.active).length);
 }
 
+const offsetSaved = ref<string | null>(null);
+async function saveOffset(s: AirplaySpeaker, raw: string) {
+  const ms = Math.round(Number(raw) || 0);
+  if (ms === s.latencyOffsetMs) return;
+  failure.value = null;
+  const res = await airplayPost("/api/airplay/speaker/offset", { name: s.name, latencyOffsetMs: ms });
+  if (!res.ok) failure.value = { title: `Couldn't set the delay for ${s.name}.`, message: res.error ?? "" };
+  else offsetSaved.value = s.name;
+  await refresh();
+}
+
 async function saveSettings(patch: { latency?: AirplayLatency; idleTimeoutSecs?: number }) {
   failure.value = null;
   const res = await airplayPost("/api/airplay/settings", patch);
@@ -164,6 +175,12 @@ function stateText(s: AirplaySpeaker): string {
             <ToggleSwitch v-else :on="s.active" :label="`Play to ${s.name}`" @toggle="toggle(s)" />
             <button v-if="s.paired" type="button" class="btn iconbtn" :aria-label="`Forget ${s.name}`" title="Forget pairing" :disabled="busyName !== null" @click="askForget(s)"><PhTrash :size="16" weight="fill" /></button>
           </div>
+        </div>
+        <div v-if="s.active" class="sub">
+          <label class="flabel" :for="`ap-off-${s.id}`">Delay (ms)</label>
+          <input :id="`ap-off-${s.id}`" class="field delay" type="number" min="-1000" max="1000" step="10"
+            :value="s.latencyOffsetMs" @change="saveOffset(s, ($event.target as HTMLInputElement).value)" />
+          <span class="stamp">{{ offsetSaved === s.name ? "Saved. Applies when the speaker next reconnects." : "Delays this speaker relative to the others." }}</span>
         </div>
         <div v-if="s.lastError && s.active" class="hint warn inrow"><PhWarning :size="16" weight="fill" /><div class="grow">{{ s.lastError }}</div></div>
       </div>
@@ -258,6 +275,10 @@ function stateText(s: AirplaySpeaker): string {
 .hint.warn b, .hint.warn svg { color: var(--warn); }
 .sect-alert { margin-bottom: 12px; }
 .inrow { margin: 0 14px 12px; }
+.sub { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 0 14px 12px 66px; }
+.sub .flabel { margin: 0; }
+.delay { width: 120px; max-width: 100%; }
+.stamp { font-size: 12px; color: var(--faint); }
 .empty, .empty-search { font-size: 13px; line-height: 1.5; color: var(--dim); padding: 4px 0; margin: 0; }
 .empty b { color: var(--txt); font-weight: 600; }
 .settings { margin-top: 18px; display: flex; flex-direction: column; gap: 12px; }
