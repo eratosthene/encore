@@ -1,13 +1,12 @@
 # AirPlay 2 output via airpipe, supervised by s6 against the container's PipeWire
 
 Operators want Soloist's audio on Roku TVs and other AirPlay 2 speakers, in sync with a
-delayed local output. A spike compared a custom Roku channel over Icecast with [airpipe](https://github.com/kushuh/airpipe)
-(Rust, Apache-2.0/MIT, a PipeWire `Audio/Sink` that plays to AirPlay 2 speakers). The
-channel drifted (~0.2 ms/s) and varied between starts. airpipe held ~1100 ms behind the
+delayed local output. A spike compared several options, and
+[airpipe](https://github.com/kushuh/airpipe) (Rust, Apache-2.0/MIT, a PipeWire `Audio/Sink`
+that plays to AirPlay 2 speakers) was the most robust. It held a steady ~1100 ms behind the
 jack with no measurable drift over 10 minutes and recovered by itself after pauses and
-Spotify track changes. **We adopt airpipe as the AirPlay 2 output.** Only Rokus that
-support AirPlay 2 work; the Roku channel stays the only route for the rest and is out of
-scope here.
+Spotify track changes. **We adopt airpipe as the AirPlay 2 output.** Only receivers that
+support AirPlay 2 work.
 
 airpipe's sink has `node.name` `airpipe` (configurable) and description `AirPlay: <speakers>`.
 It is an ordinary `Audio/Sink`, so `parseSinks`, the fan-out (ADR-0011) and the per-output
@@ -110,10 +109,10 @@ latency setting.
   are chosen per speaker inside the AirPlay section, not in the output list.
 - Risk: airpipe is a single-maintainer project created October 2026, tested by its author
   on one non-Roku speaker, and its latest release is the day of this ADR. We pin
-  version and hash, treat upgrades as deliberate bumps, and keep the Roku channel and
-  Snapcast routes available. Unverified: runs over an hour, `low-latency`/`robust`,
+  version and hash, treat upgrades as deliberate bumps, and keep the Snapcast route
+  available. Unverified: runs over an hour, `low-latency`/`robust`,
   Roku sleep/wake, restart repeatability.
-- Rokus without AirPlay 2 (e.g. Insignia 55") cannot use it.
+- Receivers without AirPlay 2 (some Rokus among them) cannot use it.
 - Bluetooth-style status in the UI: speakers not found, needs pairing, and "connected,
   but no sink" are shown as states rather than errors; the badge is not raised.
 
