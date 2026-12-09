@@ -4599,7 +4599,7 @@ function fakeAirpipe(speakers: string[], opts: { list?: string; available?: bool
     const [c] = args;
     if (c === "--version") { if (opts.available === false) throw new Error("not found"); return "airpipe 0.4.2"; }
     if (c === "list") return opts.list ?? AP_LIST;
-    if (c === "config" && args[1] === "--json") return JSON.stringify({ output: { speakers: [...speakers] }, audio: { latency: "robust", idle_timeout_secs: 0 } });
+    if (c === "config" && args[1] === "--json") return JSON.stringify({ api: 1, config: { output: { speakers: [...speakers] }, audio: { latency: "robust", idle_timeout_secs: 0 } } });
     if (c === "status") return JSON.stringify({ running: speakers.length > 0, speakers: speakers.map((n) => ({ name: n, state: "streaming", last_error: null })) });
     if (c === "add") speakers.push(args[2]);
     if (c === "remove") speakers.splice(speakers.findIndex((n) => n === args[2]), 1);
@@ -4619,7 +4619,7 @@ await test("airpipe: parseFound drops AirPlay-1 devices; merge marks active, kee
   const { speakers, unresponsive } = parseFound(AP_LIST);
   assert.deepEqual(speakers.map((s) => s.name), ["Office Roku", "Den Roku"]);
   assert.deepEqual(unresponsive, ["Sleepy"]);
-  const settings = parseSettings(JSON.stringify({ output: { speakers: ["office roku", "Gone"] }, audio: { latency: "robust", idle_timeout_secs: 0 } }));
+  const settings = parseSettings(JSON.stringify({ api: 1, config: { output: { speakers: ["office roku", "Gone"] }, audio: { latency: "robust", idle_timeout_secs: 0 } } }));
   assert.equal(settings.latency, "robust");
   assert.equal(settings.idleTimeoutSecs, 0);
   const merged = mergeSpeakers(speakers, settings, { running: true, speakers: [{ name: "Office Roku", state: "streaming", lastError: null }] });

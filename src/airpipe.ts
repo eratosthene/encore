@@ -116,7 +116,9 @@ export interface AirpipeSettings {
 }
 
 export function parseSettings(text: string): AirpipeSettings {
-  const j = parseJson(text);
+  // `airpipe config --json` wraps the settings: {api, config_file, config: {output, audio, ...}}.
+  const raw = parseJson(text);
+  const j = raw?.config ?? raw;
   const lat = j?.audio?.latency;
   return {
     speakers: Array.isArray(j?.output?.speakers) ? j.output.speakers.map(String) : [],

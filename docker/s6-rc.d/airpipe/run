@@ -16,7 +16,7 @@ wait-for-sink soloist-sink
 
 # No speakers switched on: don't create an AirPlay sink at all. The Proxy restarts this
 # service when the first speaker is switched on (or the last one off).
-n=$(airpipe config --json 2>/dev/null | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{console.log((JSON.parse(s).output.speakers||[]).length)}catch{console.log(0)}})')
+n=$(airpipe config --json 2>/dev/null | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{console.log((JSON.parse(s).config.output.speakers||[]).length)}catch{console.log(0)}})')
 if [ "${n:-0}" = "0" ]; then
   exec s6-pause
 fi
