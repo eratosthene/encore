@@ -71,6 +71,15 @@ SSH="ssh $SSH_OPTS $PI_USERNAME@$PI_IP"
      docker ps --format "{{.Names}}\t{{.Image}}\t{{.Status}}"'
    ```
 
+## Deploy a CI-built image instead
+
+If `PUBLISH_DEVELOP_IMAGE` is `true` in the repo's Actions variables, every push to
+`develop` publishes `ghcr.io/<owner>/encore:develop` (and `:sha-<commit>`) via
+`.github/workflows/image-develop.yml`, so the Pi can skip the build. Point the deploy
+compose at that tag, then `docker compose pull && docker compose up -d`. The package is
+private by default: make it public in the package settings, or `docker login ghcr.io` on
+the Pi with a token that has `read:packages`.
+
 ## Bluetooth on the test Pi
 
 The Pi's host `bluetoothd` (BlueZ 5.82) runs with a powered `hci0` and no host

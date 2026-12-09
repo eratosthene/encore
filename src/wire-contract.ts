@@ -112,11 +112,41 @@ export interface ScanDevice extends BluetoothDevice { paired: boolean }
 // GET /api/bluetooth/scan
 export interface ScanState { scanning: boolean; endsAt: number | null; devices: ScanDevice[] }
 
+export type AirplayLatency = "low-latency" | "balanced" | "robust";
+
+// One AirPlay 2 speaker: discovered on the network and/or in airpipe's active list (ADR-0036).
+export interface AirplaySpeaker {
+  id: string;
+  name: string;
+  model: string;
+  found: boolean; // currently discovered on the network
+  paired: boolean;
+  needsPairing: boolean;
+  needsPassword: boolean;
+  active: boolean; // in airpipe's speaker list: the AirPlay sink plays to it
+  latencyOffsetMs: number; // per-speaker delay (-1000..1000) to line it up with the others
+  state: string | null; // airpipe's own state: idle, connecting, streaming, retrying, in-use
+  lastError: string | null;
+}
+
+// GET /api/airplay
+export interface AirplayView {
+  available: boolean;
+  running: boolean;
+  speakers: AirplaySpeaker[];
+  unresponsive: string[];
+  latency: AirplayLatency;
+  latencyMs: number | null;
+  idleTimeoutSecs: number;
+  error: string | null; // discovery failed (e.g. no Avahi on the host)
+}
+
 // GET /api/pipewire-sinks
 export interface PwSink {
   name: string;
   description: string;
   bluetooth?: true;
+  airplay?: true; // airpipe's sink (ADR-0036): speakers are chosen in the AirPlay section
 }
 
 const BLUEZ_SINK = /^bluez_output\.([0-9A-Fa-f]{2}(?:_[0-9A-Fa-f]{2}){5})(?:\.|$)/;
