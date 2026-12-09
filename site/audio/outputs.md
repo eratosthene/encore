@@ -65,6 +65,33 @@ Host requirements:
 Disconnecting the speaker removes its output; one you switched on is kept in the list
 as **(not detected)** and skipped until it reconnects.
 
+## AirPlay 2 speakers and TVs
+
+Encore can play to AirPlay 2 receivers, including many Roku TVs and players, using
+[airpipe](https://github.com/kushuh/airpipe). Docker only. Only AirPlay 2 devices work;
+older AirPlay 1 receivers and Rokus without AirPlay 2 don't show up.
+
+1. On **Audio Outputs**, under **AirPlay 2**, find your speaker. The list refreshes on its own;
+   choose **Scan again** if it's new.
+2. If it says **Needs pairing**, choose **Pair**. The speaker or TV shows a PIN on its screen;
+   type it in. You only do this once, and the pairing survives container recreation.
+3. Switch the speaker on. Several speakers can be on at once and play in sync.
+4. Switch on the **AirPlay** output in the list above it.
+
+All AirPlay speakers share that one output, so they share one **Delay**. AirPlay plays about
+1.1 seconds late (the **Balanced** setting), so to line a hardware output up with it, give that
+output a Delay of about 1100 ms and adjust by ear. Keep **Keep speakers connected between songs**
+on, or the first second after every pause is cut off.
+
+Requirements:
+
+- **`avahi-daemon` runs on the host**, and the host's `/run/dbus` is mounted (as for Bluetooth).
+- The host firewall allows **UDP 5353, 6111 and 6112** from your LAN.
+- Not available on 32-bit ARM images.
+
+Pairing keys and settings live in `config/airpipe/` next to `config.yaml`. Keep that folder
+private: it holds the speakers' pairing keys.
+
 ## Per-output delay
 
 Each hardware output has a **Delay (ms)** setting, from 0 to 5000 ms. Use it to line a

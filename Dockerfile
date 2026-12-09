@@ -76,6 +76,29 @@ RUN set -eux; \
     apt-get autoremove -y; \
     rm -rf /tmp/snapserver.deb /var/lib/apt/lists/*
 
+# airpipe (ADR-0036): PipeWire sink that plays to AirPlay 2 speakers (Roku TVs etc.).
+# Release .deb, pinned by hash like Snapserver; apt resolves its runtime deps (libpipewire
+# is already installed). No armhf build exists, so AirPlay is amd64/arm64 only: on armhf
+# the layer is skipped and the Landing Page simply hides the AirPlay section.
+ARG AIRPIPE_VERSION=0.4.2
+ARG AIRPIPE_SHA256_AMD64=f50a66ccd3fdce3acec2c207d68a39839f3c979f96b2d87860879473e4d7ba55
+ARG AIRPIPE_SHA256_ARM64=cf741dbb3f757b53a25dcc73c39c5446e8bd549577c868ef11009046f73ffb26
+RUN set -eux; \
+    case "${TARGETARCH:-amd64}" in \
+      amd64) AP_ARCH=amd64; AP_SHA=${AIRPIPE_SHA256_AMD64} ;; \
+      arm64) AP_ARCH=arm64; AP_SHA=${AIRPIPE_SHA256_ARM64} ;; \
+      *) echo "airpipe: no release for ${TARGETARCH}; AirPlay unavailable" >&2; exit 0 ;; \
+    esac; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends curl ca-certificates; \
+    curl -fsSL "https://github.com/kushuh/airpipe/releases/download/v${AIRPIPE_VERSION}/airpipe_${AIRPIPE_VERSION}-1_${AP_ARCH}.deb" -o /tmp/airpipe.deb; \
+    echo "${AP_SHA}  /tmp/airpipe.deb" | sha256sum -c -; \
+    apt-get install -y --no-install-recommends /tmp/airpipe.deb; \
+    ldd "$(command -v airpipe)" | grep -q pipewire; \
+    apt-get purge -y curl; \
+    apt-get autoremove -y; \
+    rm -rf /tmp/airpipe.deb /var/lib/apt/lists/*
+
 WORKDIR /app
 COPY package.json package-lock.json tsconfig.json vite.config.ts ./
 RUN npm ci
@@ -95,7 +118,8 @@ COPY docker/user-bundles.d /etc/s6-overlay/user-bundles.d
 RUN chmod +x /etc/s6-overlay/s6-rc.d/soloist-proxy/run \
              /etc/s6-overlay/s6-rc.d/pipewire/run \
              /etc/s6-overlay/s6-rc.d/wireplumber/run \
-             /etc/s6-overlay/s6-rc.d/snapserver/run
+             /etc/s6-overlay/s6-rc.d/snapserver/run \
+             /etc/s6-overlay/s6-rc.d/airpipe/run
 
 # Config File is bind-mounted at /config (ADR-0010); data-dir (/data) comes from it.
 # SOLOIST_CACHE_DIR: infra path for the downloaded-binary cache (not app config).

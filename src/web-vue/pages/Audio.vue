@@ -8,6 +8,7 @@ import ToggleSwitch from "../components/ToggleSwitch.vue";
 import SectionCard from "../components/SectionCard.vue";
 import LoadingState from "../components/LoadingState.vue";
 import BluetoothSection from "../components/BluetoothSection.vue";
+import AirplaySection from "../components/AirplaySection.vue";
 import SecretRow from "../components/SecretRow.vue";
 import {
   PhBluetooth, PhBluetoothConnected, PhBroadcast, PhCheck, PhCopy, PhIdentificationCard, PhInfo, PhPlugsConnected, PhRadio, PhSpeakerHifi, PhWarning, PhWaveform,
@@ -78,6 +79,7 @@ function kindOf(s: OutputRow) {
     const status = btDevice(s)?.status;
     return status === "no-sink" ? "Bluetooth speaker · connected, no audio sink" : "Bluetooth speaker · disconnected, reconnecting";
   }
+  if (s.airplay) return "AirPlay 2 · plays to the speakers switched on below";
   return s.bluetooth ? "Bluetooth speaker" : "Hardware sink";
 }
 
@@ -315,6 +317,7 @@ function setDelay(name: string, v: string) {
     <p v-else-if="loaded && sinksLoaded" class="empty">No PipeWire sinks reported. Is the audio path up?</p>
     <LoadingState v-else />
   </SectionCard>
+  <AirplaySection />
   <BluetoothSection placement="docker" />
   </div>
 </template>

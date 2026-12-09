@@ -1,0 +1,24 @@
+#!/command/with-contenv sh
+# AirPlay 2 output (ADR-0036): airpipe registers an "AirPlay: <speakers>" Audio/Sink
+# (node.name "airpipe") in the container's PipeWire and plays it to the speakers the
+# operator switched on in the Landing Page. Keys and settings persist in
+# /config/airpipe/{config.toml,devices.toml} (the bind-mounted Config dir).
+# airpipe discovers speakers through the host's Avahi on the system bus (/run/dbus).
+export XDG_CONFIG_HOME=/config
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/pipewire}"
+export RUST_LOG="${RUST_LOG:-airpipe=info}"
+
+# First boot: keep speakers connected (default 30 s idle loses the first second after
+# every pause, audible on each Spotify track gap). Never overwrites an existing file.
+[ -f /config/airpipe/config.toml ] || airpipe config set audio.idle_timeout_secs 0 >/dev/null 2>&1
+
+wait-for-sink soloist-sink
+
+# No speakers switched on: don't create an AirPlay sink at all. The Proxy restarts this
+# service when the first speaker is switched on (or the last one off).
+n=$(airpipe config --json 2>/dev/null | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{console.log((JSON.parse(s).output.speakers||[]).length)}catch{console.log(0)}})')
+if [ "${n:-0}" = "0" ]; then
+  exec s6-pause
+fi
+
+exec airpipe run

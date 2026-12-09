@@ -55,6 +55,11 @@ import {
 } from "./pipewire.js";
 import { reconnectLoop } from "./reconnect.js";
 import {
+  AirpipeError, getAirplayView, setSpeakerActive, setAirplaySettings, forgetSpeaker, startPairing, submitPin,
+  cancelAirplayPairing, pairingInProgress, mergeSpeakers, parseFound, parseSettings, resetAirpipeAvailability,
+  type AirpipeRunner, type AirpipeSpawner,
+} from "./airpipe.js";
+import {
   BluetoothError,
   connectBluetooth,
   disconnectBluetooth,
@@ -4578,6 +4583,189 @@ await test("unhandledRejection handler surfaces detached faults", async () => {
     caught instanceof Error && caught.message === "detached-boom",
     "detached rejection reaches the scoped handler",
   );
+});
+
+
+// ---- AirPlay 2 output via airpipe (ADR-0036) ----
+const AP_LIST = JSON.stringify({ api: 1, speakers: [
+  { id: "AA", name: "Office Roku", model: "Roku Express", address: "10.0.0.5", airplay2: true, needs_pairing: true, paired: true, needs_password: false },
+  { id: "BB", name: "Den Roku", model: "Roku Ultra", address: "10.0.0.6", airplay2: true, needs_pairing: true, paired: false, needs_password: false },
+  { id: "CC", name: "Old Amp", model: "Yamaha", address: "10.0.0.7", airplay2: false, needs_pairing: false, paired: false, needs_password: false },
+], unresponsive: ["Sleepy"] });
+function fakeAirpipe(speakers: string[], opts: { list?: string; available?: boolean } = {}) {
+  const calls: string[][] = [];
+  const run: AirpipeRunner = async (args) => {
+    calls.push(args);
+    const [c] = args;
+    if (c === "--version") { if (opts.available === false) throw new Error("not found"); return "airpipe 0.4.2"; }
+    if (c === "list") return opts.list ?? AP_LIST;
+    if (c === "config" && args[1] === "--json") return JSON.stringify({ output: { speakers: [...speakers] }, audio: { latency: "robust", idle_timeout_secs: 0 } });
+    if (c === "status") return JSON.stringify({ running: speakers.length > 0, speakers: speakers.map((n) => ({ name: n, state: "streaming", last_error: null })) });
+    if (c === "add") speakers.push(args[2]);
+    if (c === "remove") speakers.splice(speakers.findIndex((n) => n === args[2]), 1);
+    return "";
+  };
+  let restarts = 0;
+  return { run, calls, restart: async () => { restarts++; }, restarts: () => restarts };
+}
+async function withDocker<T>(fn: () => Promise<T>): Promise<T> {
+  const was = isDockerMode();
+  setDockerMode(true);
+  resetAirpipeAvailability();
+  try { return await fn(); } finally { setDockerMode(was); resetAirpipeAvailability(); }
+}
+
+await test("airpipe: parseFound drops AirPlay-1 devices; merge marks active, keeps absent active speakers", async () => {
+  const { speakers, unresponsive } = parseFound(AP_LIST);
+  assert.deepEqual(speakers.map((s) => s.name), ["Office Roku", "Den Roku"]);
+  assert.deepEqual(unresponsive, ["Sleepy"]);
+  const settings = parseSettings(JSON.stringify({ output: { speakers: ["office roku", "Gone"] }, audio: { latency: "robust", idle_timeout_secs: 0 } }));
+  assert.equal(settings.latency, "robust");
+  assert.equal(settings.idleTimeoutSecs, 0);
+  const merged = mergeSpeakers(speakers, settings, { running: true, speakers: [{ name: "Office Roku", state: "streaming", lastError: null }] });
+  assert.deepEqual(merged.map((m) => [m.name, m.active, m.found, m.needsPairing]), [["Office Roku", true, true, false], ["Den Roku", false, true, true], ["Gone", true, false, false]]);
+  assert.equal(merged[0].state, "streaming");
+});
+
+await test("airpipe: view is unavailable outside Docker mode and when the binary is missing", async () => {
+  resetAirpipeAvailability();
+  const f = fakeAirpipe([]);
+  assert.equal((await getAirplayView(f.run)).available, false, "not Docker mode");
+  assert.equal(f.calls.length, 0, "no airpipe call outside Docker");
+  await withDocker(async () => {
+    const missing = fakeAirpipe([], { available: false });
+    assert.equal((await getAirplayView(missing.run)).available, false);
+    resetAirpipeAvailability();
+    const ok = fakeAirpipe(["Office Roku"]);
+    const v = await getAirplayView(ok.run);
+    assert.equal(v.available, true);
+    assert.equal(v.running, true);
+    assert.equal(v.latency, "robust");
+    assert.equal(v.speakers.find((s) => s.name === "Office Roku")?.active, true);
+  });
+});
+
+await test("airpipe: toggling speakers - live reload, restart only when the sink must appear or vanish", async () => {
+  await withDocker(async () => {
+    const f = fakeAirpipe([]);
+    await setSpeakerActive("Office Roku", true, f.run, f.restart);
+    assert.deepEqual(f.calls.filter((c) => c[0] === "add"), [["add", "--", "Office Roku"]]);
+    assert.equal(f.restarts(), 1, "empty -> one speaker restarts so the sink appears");
+    resetAirpipeAvailability();
+    const g = fakeAirpipe(["Office Roku"]);
+    await setSpeakerActive("Den Roku", true, g.run, g.restart).catch(() => {});
+    assert.equal(g.restarts(), 0);
+    const h = fakeAirpipe(["Office Roku", "Den Roku"]);
+    await setSpeakerActive("Den Roku", false, h.run, h.restart);
+    assert.equal(h.restarts(), 0, "removing one of two is a live reload");
+    await setSpeakerActive("Office Roku", false, h.run, h.restart);
+    assert.equal(h.restarts(), 1, "last speaker off restarts so the sink goes away");
+    await setSpeakerActive("Office Roku", false, h.run, h.restart);
+    assert.equal(h.restarts(), 1, "already off is a no-op");
+  });
+});
+
+await test("airpipe: refuses unpaired, absent and malformed speakers", async () => {
+  await withDocker(async () => {
+    const f = fakeAirpipe(["Office Roku"]);
+    await assert.rejects(setSpeakerActive("Den Roku", true, f.run, f.restart), (e: AirpipeError) => e.kind === "needs-pairing");
+    await assert.rejects(setSpeakerActive("Nowhere", true, f.run, f.restart), (e: AirpipeError) => e.kind === "not-found");
+    await assert.rejects(setSpeakerActive("", true, f.run, f.restart), (e: AirpipeError) => e.kind === "bad-request");
+    await assert.rejects(setSpeakerActive("Office Roku", "yes", f.run, f.restart), (e: AirpipeError) => e.kind === "bad-request");
+    assert.ok(!f.calls.some((c) => c[0] === "add"), "nothing was added");
+  });
+});
+
+await test("airpipe: settings validate, clear latency_ms, and restart", async () => {
+  await withDocker(async () => {
+    const f = fakeAirpipe([]);
+    await setAirplaySettings({ latency: "low-latency", idleTimeoutSecs: 0 }, f.run, f.restart);
+    assert.deepEqual(f.calls.filter((c) => c[0] === "config" && c[1] !== "--json"), [
+      ["config", "unset", "audio.latency_ms"], ["config", "set", "audio.latency", "low-latency"], ["config", "set", "audio.idle_timeout_secs", "0"],
+    ]);
+    assert.equal(f.restarts(), 1);
+    await assert.rejects(setAirplaySettings({ latency: "fast" }, f.run, f.restart), (e: AirpipeError) => e.kind === "bad-request");
+    await assert.rejects(setAirplaySettings({ idleTimeoutSecs: -1 }, f.run, f.restart), (e: AirpipeError) => e.kind === "bad-request");
+    await assert.rejects(setAirplaySettings({ idleTimeoutSecs: "5" }, f.run, f.restart), (e: AirpipeError) => e.kind === "bad-request");
+  });
+});
+
+await test("airpipe: forget switches the speaker off, then unpairs", async () => {
+  await withDocker(async () => {
+    const f = fakeAirpipe(["Office Roku"]);
+    await forgetSpeaker("Office Roku", f.run, f.restart);
+    assert.deepEqual(f.calls.filter((c) => ["remove", "unpair"].includes(c[0])), [["remove", "--", "Office Roku"], ["unpair", "--", "Office Roku"]]);
+  });
+});
+
+function fakePair(opts: { prompt?: boolean; exit?: (pin: string) => number; stderr?: string } = {}) {
+  const child: any = new EventEmitter();
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  child.stdin = new PassThrough();
+  let killed = false;
+  child.kill = () => { killed = true; setImmediate(() => child.emit("close", null)); return true; };
+  const args: string[][] = [];
+  const spawnFn: AirpipeSpawner = (a) => {
+    args.push(a);
+    setImmediate(() => {
+      if (opts.prompt === false) { child.emit("close", 0); return; }
+      child.stdout.write("Enter the PIN shown by Office Roku: ");
+    });
+    let buf = "";
+    child.stdin.on("data", (d: Buffer) => {
+      buf += d.toString();
+      if (!buf.includes("\n")) return;
+      const code = (opts.exit ?? (() => 0))(buf.trim());
+      if (code !== 0 && opts.stderr) child.stderr.write(`Error: ${opts.stderr}\n`);
+      setImmediate(() => child.emit("close", code));
+    });
+    return child;
+  };
+  return { spawnFn, args, killed: () => killed };
+}
+
+await test("airpipe: PIN pairing flow - spawn, prompt, submit PIN, success; one at a time", async () => {
+  await withDocker(async () => {
+    const f = fakeAirpipe([]);
+    const p = fakePair({ exit: (pin) => (pin === "1234" ? 0 : 1), stderr: "wrong PIN" });
+    const r = await startPairing("Office Roku", undefined, p.spawnFn, f.run);
+    assert.deepEqual(r, { needsPin: true });
+    assert.deepEqual(p.args[0], ["pair", "--", "Office Roku"]);
+    assert.equal(pairingInProgress(), "Office Roku");
+    await assert.rejects(startPairing("Den Roku", undefined, p.spawnFn, f.run), (e: AirpipeError) => e.kind === "busy");
+    await assert.rejects(submitPin("bad pin!"), (e: AirpipeError) => e.kind === "bad-request");
+    await submitPin("1234");
+    assert.equal(pairingInProgress(), null);
+    await assert.rejects(submitPin("1234"), (e: AirpipeError) => e.kind === "not-found");
+  });
+});
+
+await test("airpipe: wrong PIN reports airpipe's error; password pairing passes --password; cancel kills the child", async () => {
+  await withDocker(async () => {
+    const f = fakeAirpipe([]);
+    const bad = fakePair({ exit: () => 1, stderr: "pairing rejected" });
+    await startPairing("Office Roku", undefined, bad.spawnFn, f.run);
+    await assert.rejects(submitPin("0000"), (e: AirpipeError) => e.kind === "failed" && /rejected/.test(e.message));
+    assert.equal(pairingInProgress(), null);
+
+    const pw = fakePair({ prompt: false });
+    assert.deepEqual(await startPairing("Den Roku", "s3cret", pw.spawnFn, f.run), { needsPin: false });
+    assert.deepEqual(pw.args[0], ["pair", "--password", "s3cret", "--", "Den Roku"]);
+
+    const c = fakePair();
+    await startPairing("Office Roku", undefined, c.spawnFn, f.run);
+    cancelAirplayPairing();
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    assert.ok(c.killed());
+    assert.equal(pairingInProgress(), null);
+  });
+});
+
+await test("airpipe: parseSinks tags the airpipe sink", async () => {
+  const dump = JSON.stringify([{ info: { props: { "media.class": "Audio/Sink", "node.name": "airpipe", "node.description": "AirPlay: Office Roku" } } }]);
+  assert.deepEqual(parseSinks(dump), [{ name: "airpipe", description: "AirPlay: Office Roku", airplay: true }]);
 });
 
 // Let any detached rejection reach the handler above before we tally — Node surfaces
