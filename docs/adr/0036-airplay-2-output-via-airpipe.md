@@ -43,25 +43,37 @@ pairing keys (in `devices.toml`) survive container recreation and are backed up 
 `config.yaml`, which already holds the session secret and web password. No new volume or
 compose change. The files are `0600` as airpipe writes them.
 
-**4. Who owns what.** airpipe's own files are the source of truth for *which speakers
-play and how* (ADR-0010 stays true for Encore's own settings). Encore never writes the
-TOML by hand: it drives the `airpipe` CLI (`use`, `config set`, `config set-speaker`,
-`unpair`, `list --json`, `status --json`), which validates and preserves comments, and
-restarts the service with `s6-svc -r` to apply (`restartSnapserver` precedent). The
-restart drops only the AirPlay sink; the Proxy's existing sink polling and
-`reconcileOutputs` retry then re-link and re-delay it when the node returns. A brief
-AirPlay glitch on Save is accepted, as in ADR-0013. Which Audio Outputs are *selected*
-stays in `audio.outputs` (`airpipe` by `node.name`), like every other sink.
+**4. Who owns what, and how speakers are chosen.** airpipe's own files are the source of
+truth for *which speakers play and how* (ADR-0010 stays true for Encore's own settings).
+Encore never writes the TOML by hand: it drives the `airpipe` CLI (`add`, `remove`,
+`config set`, `config set-speaker`, `unpair`, `list --json`, `status --json`,
+`config --json`), which validates, preserves comments, and, for speaker changes, makes a
+running airpipe pick them up live (`reload`). **Which speakers are active is therefore a
+per-speaker toggle in the UI** (the speaker list in `config.toml`), applied without
+restarting anything and without dropping the sink or glitching other outputs. Restarting
+the service (`s6-svc -r`, as `restartSnapserver`) is only needed when the sink must appear
+or disappear (the active list goes from empty to non-empty or back) and when latency or
+idle settings change, since airpipe reads those at start. The restart drops only the
+AirPlay sink; sink polling and `reconcileOutputs` re-link and re-delay it when the node
+returns. Which Audio Outputs are *selected* stays in `audio.outputs` (`airpipe` by
+`node.name`), like every other sink. Per-speaker trim (`latency_offset_ms`, volume cap)
+goes through `config set-speaker`.
 
-**5. Pairing from the web UI.** `airpipe pair <speaker>` makes the speaker show a PIN and
-then reads one line from stdin. The Proxy spawns it with piped stdin, sees the
-`Enter the PIN shown by` prompt, pushes a prompt to the requesting browser session, and
-writes the PIN back; this reuses the Bluetooth pairing prompt flow (ADR-0033: Web
-Session only, prompts over the App-Control WebSocket, cancel and timeout included).
-Speakers with a device password use `--password`. The same child works from a CLI inside
-the container (`docker exec … airpipe pair`), which stays supported. Pairing is one-time
-per speaker; `airpipe unpair` backs "Forget". Pairing works with airpipe stopped (it only
-discovers and talks to the speaker), so a first-time pair does not need the sink.
+**5. Discovery and pairing from the web UI.** The AirPlay section runs
+`airpipe list --json` when opened, on a Scan button, and on a slow poll while open
+(speakers appear and vanish as they wake, so the list is refreshed, not remembered); each
+speaker shows paired / needs pairing / needs password. Encore never starts pairing by
+itself: routing audio to an unpaired speaker just shows "needs pairing" with a Pair button.
+`airpipe pair <speaker>` makes the speaker show a PIN on its screen and then reads one
+line from stdin. Over plain HTTP, `POST /api/airplay/pair` spawns it with piped stdin and
+returns once the PIN prompt appears; `POST /api/airplay/pair/pin` writes the PIN, waits
+for exit and reports success or the airpipe error; `POST /api/airplay/pair/cancel` kills
+it. One pairing at a time, 60 s timeout, Web Session only. (This is deliberately not the
+Bluetooth WebSocket prompt flow of ADR-0033: the PIN is read off the TV by someone
+already at the page, so a request/response pair is enough.) Speakers with a device
+password send it in the same request (`--password`). `docker exec … airpipe pair` also
+works. `airpipe unpair` backs "Forget". Pairing needs only discovery and the speaker, not
+a running airpipe.
 
 **6. Defaults.** `idle_timeout_secs = 0`: the first 0.5-1 s after any pause is otherwise
 lost, which is audible on every Spotify track gap; the cost is ~1.5 Mbit/s of Wi-Fi per
@@ -87,14 +99,16 @@ latency setting.
 - **Encore-owned `audio.airplay` in `config.yaml` rendered into `config.toml`**: rejected
   for now. It duplicates airpipe's validation and creates two sources of truth; driving
   the CLI avoids both. Revisit if `airpipe config` proves too coarse.
-- **Per-speaker Audio Outputs**: not possible; airpipe exposes one sink for its whole
-  speaker group (synchronised multi-room). Individual trim uses `latency_offset_ms` per
-  speaker, not Encore's per-output delay.
+- **Per-speaker Audio Outputs**: not possible; airpipe allows one running instance with one
+  sink for its whole speaker group (synchronised multi-room). Speakers are instead
+  toggled inside the AirPlay section, and individual trim uses `latency_offset_ms`, not
+  Encore's per-output delay. Separate sinks would need an upstream change.
 
 ## Consequences
 
 - Docker-only, and a no-op wherever ADR-0011 is: no PipeWire graph, no airpipe.
-- One AirPlay Audio Output (`airpipe`) and one Encore delay for the whole group.
+- One AirPlay Audio Output (`airpipe`) and one Encore delay for the whole group; speakers
+  are chosen per speaker inside the AirPlay section, not in the output list.
 - Risk: airpipe is a single-maintainer project created October 2026, tested by its author
   on one non-Roku speaker, and its latest release is the day of this ADR. We pin
   version and hash, treat upgrades as deliberate bumps, and keep the Roku channel and
@@ -104,21 +118,18 @@ latency setting.
 - Bluetooth-style status in the UI: speakers not found, needs pairing, and "connected,
   but no sink" are shown as states rather than errors; the badge is not raised.
 
-## Plan (after approval)
+## Plan
 
 1. **Image:** Dockerfile `.deb` install with pinned hashes, `ldd` check; s6 `airpipe`
    service (`type`, `run`, `dependencies.d/wireplumber`), `chmod`, user bundle entry.
-2. **Seed:** first-run `config.toml` defaults (idle 0, balanced) in the run script or a
-   Proxy startup step.
-3. **Proxy (`src/airpipe.ts`):** `list`, `status`, `use`, `config set`, `unpair`, and the
-   interactive `pair` runner behind an injectable runner (as `pipewire.ts`); restart via
-   `s6-svc -r`; tests with fake runner and fake pair child.
-4. **API + wire-contract:** `GET /api/airpipe` (speakers, paired, needs-pairing, running,
-   latency), actions to set speakers/latency, pair/unpair, prompt stream mirroring
-   `bluetooth_prompt`; Web Session only.
-5. **Web UI:** AirPlay section in Audio Outputs per `DESIGN.md`/`docs/design`, with the
-   1100 ms delay hint.
-6. **`parseSinks`:** tag the `airpipe` sink (`airplay: true`) for grouping; otherwise
-   unchanged. Docs: README/site requirements (Avahi, firewall), deploy notes.
-7. **Verify on the Pi** (with the user's go-ahead): rebuild, pair, 10-minute offset and
+2. **Proxy (`src/airpipe.ts`):** `list`, `status`, config read, add/remove, settings,
+   `unpair`, the interactive `pair` runner, all behind an injectable runner (as
+   `pipewire.ts`); restart via `s6-svc -r`; first-run defaults (idle 0, balanced);
+   tests with a fake runner and fake pair child in `selftest.ts`.
+3. **API + wire-contract:** `GET /api/airplay`, speaker toggle, settings, pair/pin/cancel,
+   unpair; Web Session only.
+4. **Web UI:** AirPlay section in Audio per `DESIGN.md`/`docs/design`, with the 1100 ms
+   jack-delay hint.
+5. **`parseSinks`:** tag the `airpipe` sink; docs: site requirements (Avahi, firewall).
+6. **Verify on the Pi** (with the user's go-ahead): rebuild, pair, 10-minute offset and
    recreate-persistence check.
