@@ -4768,6 +4768,20 @@ await test("airpipe: parseSinks tags the airpipe sink", async () => {
   assert.deepEqual(parseSinks(dump), [{ name: "airpipe", description: "AirPlay: Office Roku", airplay: true }]);
 });
 
+
+const airplayOutMod = await loadRawTs("../src/web-vue/lib/airplayOutput.ts");
+await webTest("airplay output follows the speakers: on with the first, off with the last, no duplicates", airplayOutMod, async () => {
+  const { syncAirplayOutput } = airplayOutMod as { syncAirplayOutput: (o: string[], n: number) => boolean };
+  const outs = ["hw"];
+  assert.equal(syncAirplayOutput(outs, 1), true);
+  assert.deepEqual(outs, ["hw", "airpipe"]);
+  assert.equal(syncAirplayOutput(outs, 2), false, "already on: unchanged");
+  assert.deepEqual(outs, ["hw", "airpipe"]);
+  assert.equal(syncAirplayOutput(outs, 0), true);
+  assert.deepEqual(outs, ["hw"]);
+  assert.equal(syncAirplayOutput(outs, 0), false);
+});
+
 // Let any detached rejection reach the handler above before we tally — Node surfaces
 // these on a later macrotask, after the last awaited test resolves.
 await new Promise((r) => setImmediate(r));

@@ -11,6 +11,11 @@ const LATENCY_LABEL: Record<AirplayLatency, string> = {
   robust: "Robust (about 2 s). For weak or busy Wi-Fi",
 };
 
+const props = defineProps<{ outputOn: boolean }>();
+// Fired after a speaker is switched on or off, with how many are now on, so the page can
+// switch the AirPlay output row on/off with it and re-read the sink list.
+const emit = defineEmits<{ (e: "active-changed", count: number): void }>();
+
 const { view, loaded, refresh } = useAirplay();
 const speakers = computed(() => view.value.speakers);
 const busyName = ref<string | null>(null);
@@ -36,6 +41,7 @@ async function toggle(s: AirplaySpeaker) {
   busyName.value = null;
   if (!res.ok) failure.value = { title: `Couldn't ${s.active ? "switch off" : "switch on"} ${s.name}.`, message: res.error ?? "" };
   await refresh();
+  if (res.ok) emit("active-changed", speakers.value.filter((x) => x.active).length);
 }
 
 async function beginPair(s: AirplaySpeaker) {
@@ -99,6 +105,7 @@ async function confirmForget() {
   busyName.value = null;
   if (!res.ok) failure.value = { title: `Couldn't forget ${s.name}.`, message: res.error ?? "" };
   await refresh();
+  if (res.ok) emit("active-changed", speakers.value.filter((x) => x.active).length);
 }
 
 async function saveSettings(patch: { latency?: AirplayLatency; idleTimeoutSecs?: number }) {
@@ -175,6 +182,10 @@ function stateText(s: AirplaySpeaker): string {
         <input type="checkbox" :checked="keepConnected" @change="saveSettings({ idleTimeoutSecs: ($event.target as HTMLInputElement).checked ? 0 : 30 })" />
         <span>Keep speakers connected between songs. Otherwise the first second after a pause is cut off.</span>
       </label>
+      <div v-if="anyActive && !props.outputOn" class="hint warn" role="alert">
+        <PhWarning :size="16" weight="fill" />
+        <div><b>The AirPlay output is switched off, so nothing will play yet.</b> Switch on <b>AirPlay</b> in the outputs list above, then Save.</div>
+      </div>
       <div v-if="anyActive" class="hint">
         <PhInfo :size="16" weight="fill" />
         <div><b>AirPlay plays about 1.1 s late.</b> To line a hardware output up with it, give that output a <b>Delay</b> of about 1100 ms, then adjust by ear. Changing latency restarts the AirPlay output.</div>
