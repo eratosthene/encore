@@ -297,8 +297,6 @@ onBeforeUnmount(() => {
 
 <style>
 html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); }
-/* A touchscreen kiosk: no mouse pointer. */
-* { cursor: none !important; }
 body { color: var(--txt); font-family: var(--sans); -webkit-user-select: none; user-select: none; touch-action: manipulation; }
 </style>
 
