@@ -21,6 +21,13 @@ port = 1780
 doc_root = /usr/share/snapserver/snapweb
 `;
 export const MAX_OUTPUT_DELAY_MS = 5000;
+// Per-output gain trim (dB) applied to the output's PipeWire sink node: cut-only.
+export const MIN_OUTPUT_TRIM_DB = -40;
+export const MAX_OUTPUT_TRIM_DB = 0;
+// A HiFiBerry-style DAC line output is much hotter than the Pi's headphone jack, so its
+// default is a 12 dB cut until the operator sets something else.
+export const DEFAULT_DAC_TRIM_DB = -12;
+export const DEFAULT_SCREEN_HELPER_SOCKET = "/run/encore-screen/helper.sock";
 
 export class ConfigError extends Error {}
 
@@ -123,8 +130,23 @@ export interface AudioConfig {
   outputs: string[];
   snapcast: boolean;
   outputDelays: Record<string, number>; // node.name -> ms, hardware sinks only; 0/absent = none
+  outputTrims: Record<string, number>;  // node.name -> dB (MIN..MAX_OUTPUT_TRIM_DB), hardware sinks only; absent = the sink's default
   externalSnapcast: ExternalSnapcastConfig;
   icecast: IcecastConfig;
+}
+
+export const SCREEN_THEMES = ["dark", "light"] as const;
+
+// The local touchscreen page (/screen). Brightness is a base percentage; the dimmed and
+// idle levels are percentages of that base.
+export interface ScreenConfig {
+  enabled: boolean;
+  theme: (typeof SCREEN_THEMES)[number];
+  brightness: number;   // base backlight, percent 5-100
+  dimPercent: number;   // while playing but untouched: percent of the base
+  idlePercent: number;  // while paused/stopped: percent of the base
+  idleMinutes: number;  // how long before dimming
+  helperSocket: string; // the host helper's unix socket (brightness, power)
 }
 
 export const LISTENER_SOURCES = ["snapcast", "icecast"] as const;
@@ -175,6 +197,7 @@ export interface Config {
   web: WebConfig;
   audio: AudioConfig;
   overlay: OverlayConfig;
+  screen: ScreenConfig;
 }
 
 export function coerceBool(value: unknown, def: boolean): boolean {
@@ -313,6 +336,7 @@ export const APPLY_STRATEGY = {
     outputs: "callback",
     snapcast: "callback",
     outputDelays: "callback",
+    outputTrims: "callback",
     externalSnapcast: "callback",
     icecast: "callback",
   } satisfies Record<keyof AudioConfig, ApplyStrategy>,
@@ -337,7 +361,45 @@ export const APPLY_STRATEGY = {
     lineCount: "callback",
     timingOffsetMs: "callback",
   } satisfies Record<keyof OverlayConfig, ApplyStrategy>,
+  // /screen reads these live on each page load and state fetch; nothing needs restarting.
+  screen: {
+    enabled: "live",
+    theme: "live",
+    brightness: "live",
+    dimPercent: "live",
+    idlePercent: "live",
+    idleMinutes: "live",
+    helperSocket: "live",
+  } satisfies Record<keyof ScreenConfig, ApplyStrategy>,
 } satisfies Record<keyof Config, ApplyStrategy | Record<string, ApplyStrategy>>;
+
+function clampInt(n: number, lo: number, hi: number): number {
+  return Math.min(hi, Math.max(lo, Math.round(n)));
+}
+
+function parseScreen(raw: Record<string, any>): ScreenConfig {
+  return {
+    enabled: coerceBool(raw.enabled, true),
+    theme: raw.theme === "light" ? "light" : "dark",
+    brightness: clampInt(coerceInt(raw.brightness, 100), 5, 100),
+    dimPercent: clampInt(coerceInt(raw.dim_percent, 50), 5, 100),
+    idlePercent: clampInt(coerceInt(raw.idle_percent, 25), 5, 100),
+    idleMinutes: clampInt(coerceInt(raw.idle_minutes, 1), 1, 120),
+    helperSocket: String(raw.helper_socket ?? "").trim() || DEFAULT_SCREEN_HELPER_SOCKET,
+  };
+}
+
+function screenToRaw(c: ScreenConfig): Record<string, unknown> {
+  return {
+    enabled: c.enabled,
+    theme: c.theme,
+    brightness: c.brightness,
+    dim_percent: c.dimPercent,
+    idle_percent: c.idlePercent,
+    idle_minutes: c.idleMinutes,
+    helper_socket: c.helperSocket,
+  };
+}
 
 function parseOverlay(raw: Record<string, any>): OverlayConfig {
   const out: Record<string, unknown> = {};
@@ -367,6 +429,7 @@ function parseConfig(raw: unknown): Config {
   const web = d.web ?? {};
   const audio = d.audio ?? {};
   const overlay = d.overlay ?? {};
+  const screen = d.screen ?? {};
 
   const urlsRaw = webhooks.urls ?? {};
   if (typeof urlsRaw !== "object" || Array.isArray(urlsRaw)) {
@@ -397,6 +460,17 @@ function parseConfig(raw: unknown): Config {
   const outputDelays: Record<string, number> = {};
   for (const [k, v] of Object.entries(outputDelaysRaw)) {
     outputDelays[k] = Math.min(MAX_OUTPUT_DELAY_MS, Math.max(0, coerceInt(v, 0)));
+  }
+
+  const outputTrimsRaw = audio.output_trims ?? {};
+  if (typeof outputTrimsRaw !== "object" || Array.isArray(outputTrimsRaw)) {
+    throw new ConfigError("audio.output_trims must be a mapping");
+  }
+  const outputTrims: Record<string, number> = {};
+  for (const [k, v] of Object.entries(outputTrimsRaw)) {
+    // Round to the half-dB the slider moves in; cut-only.
+    const db = Math.round(coerceFloat(v, 0) * 2) / 2;
+    outputTrims[k] = Math.min(MAX_OUTPUT_TRIM_DB, Math.max(MIN_OUTPUT_TRIM_DB, db));
   }
 
   return {
@@ -446,10 +520,12 @@ function parseConfig(raw: unknown): Config {
       outputs: outputsRaw.map((o: unknown) => String(o)),
       snapcast: coerceBool(audio.snapcast, true),
       outputDelays,
+      outputTrims,
       externalSnapcast: parseExternalSnapcast(audio.external_snapcast ?? {}),
       icecast: parseIcecast(audio.icecast ?? {}),
     },
     overlay: parseOverlay(overlay),
+    screen: parseScreen(screen),
   };
 }
 
@@ -584,10 +660,12 @@ function configToRaw(c: Config): Record<string, unknown> {
       outputs: c.audio.outputs,
       snapcast: c.audio.snapcast,
       output_delays: c.audio.outputDelays,
+      output_trims: c.audio.outputTrims,
       external_snapcast: { ...c.audio.externalSnapcast },
       icecast: icecastToRaw(c.audio.icecast),
     },
     overlay: overlayToRaw(c.overlay),
+    screen: screenToRaw(c.screen),
   };
 }
 

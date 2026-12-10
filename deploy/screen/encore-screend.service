@@ -1,0 +1,17 @@
+[Unit]
+Description=Encore screen helper (backlight, power)
+Documentation=https://github.com/applied-chaos/encore/blob/develop/deploy/screen/README.md
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/encore-screen/encore-screend.py --socket /run/encore-screen/helper.sock
+# The socket lives in a directory the Encore container bind-mounts. Keep the directory when the
+# helper restarts so the container's mount never goes stale.
+RuntimeDirectory=encore-screen
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

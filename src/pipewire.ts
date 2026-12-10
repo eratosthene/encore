@@ -5,7 +5,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import type { Config } from "./config.js";
-import { MAX_OUTPUT_DELAY_MS } from "./config.js";
+import { DEFAULT_DAC_TRIM_DB, MAX_OUTPUT_DELAY_MS, MAX_OUTPUT_TRIM_DB, MIN_OUTPUT_TRIM_DB } from "./config.js";
 import { makeLog } from "./log.js";
 import type { PwSink } from "./wire-contract.js";
 
@@ -71,11 +71,69 @@ export function parseSinks(pwDumpJson: string, exclude: string[] = []): PwSink[]
     // name (or nick) distinguishes cards (e.g. "IQaudIODAC" vs "bcm2835 Headphones").
     const desc = props["alsa.card_name"] ?? props["node.nick"] ?? props["node.description"] ?? name;
     const sink: PwSink = { name, description: String(desc) };
+    if (typeof (o as any).id === "number") sink.id = (o as any).id;
+    // A HiFiBerry-style DAC's line output is far hotter than the Pi's headphone jack.
+    if (/hifiberry/i.test(`${props["alsa.card_name"] ?? ""} ${props["device.product.name"] ?? ""}`)) {
+      sink.defaultTrimDb = DEFAULT_DAC_TRIM_DB;
+    }
     if (props["device.api"] === "bluez5" || name.startsWith("bluez_output.")) sink.bluetooth = true;
     if (name === "airpipe") sink.airplay = true;
     sinks.push(sink);
   }
   return sinks;
+}
+
+// The gain (dB, cut-only) an output gets: the operator's value, else the sink's default.
+export function trimDbFor(cfg: Config, sink: PwSink): number {
+  const set = cfg.audio.outputTrims?.[sink.name];
+  const db = set ?? sink.defaultTrimDb ?? 0;
+  return Math.min(MAX_OUTPUT_TRIM_DB, Math.max(MIN_OUTPUT_TRIM_DB, db));
+}
+
+export function dbToLinear(db: number): number {
+  return Math.round(Math.pow(10, db / 20) * 1e6) / 1e6;
+}
+
+// PipeWire-only (no ALSA mixer): set the sink node's per-channel volume. For these ALSA
+// sinks that is a software gain ahead of the DAC; the hardware mixer is not touched.
+async function setSinkGain(id: number, db: number, run: Runner): Promise<void> {
+  const g = dbToLinear(db);
+  await run("pw-cli", ["s", String(id), "Props", `{ channelVolumes: [ ${g}, ${g} ] }`]);
+}
+
+export interface OutputTrimView {
+  name: string;
+  description: string;
+  trimDb: number;
+  defaultTrimDb: number;
+}
+
+// Hardware outputs the operator can trim: real sinks only (no Snapcast/Bluetooth/AirPlay).
+function trimmable(sinks: PwSink[], cfg: Config): PwSink[] {
+  return sinks.filter((s) => typeof s.id === "number" && !s.bluetooth && !s.airplay && s.name !== cfg.streamName);
+}
+
+export async function listOutputTrims(cfg: Config, run: Runner = defaultRun): Promise<OutputTrimView[]> {
+  const sinks = trimmable(parseSinks(await run("pw-dump", []), [cfg.streamName]), cfg);
+  return sinks.map((s) => ({ name: s.name, description: s.description, trimDb: trimDbFor(cfg, s), defaultTrimDb: s.defaultTrimDb ?? 0 }));
+}
+
+// Apply the configured trim to every selected hardware output (and any output with an
+// explicit trim). Idempotent and failure-tolerant: a missing PipeWire graph is a no-op.
+export async function applyOutputTrims(cfg: Config, run: Runner = defaultRun): Promise<string[]> {
+  const applied: string[] = [];
+  try {
+    const selected = new Set(cfg.audio.outputs.map((o) => o.trim()));
+    const sinks = trimmable(parseSinks(await run("pw-dump", []), [cfg.streamName]), cfg);
+    for (const s of sinks) {
+      if (!selected.has(s.name) && cfg.audio.outputTrims?.[s.name] === undefined) continue;
+      await setSinkGain(s.id as number, trimDbFor(cfg, s), run);
+      applied.push(s.name);
+    }
+  } catch (err) {
+    log.warn("output trim not applied: %s", (err as Error).message);
+  }
+  return applied;
 }
 
 export function desiredTargets(cfg: Config): string[] {
@@ -362,6 +420,8 @@ async function runReconcile(cfg: Config, opts: ReconcileOptions): Promise<Reconc
   }
 
   log("reconcile: linked=%o removed=%o missing=%o", result.linked, result.removed, result.missing);
+  const trimmed = await applyOutputTrims(cfg, run);
+  if (trimmed.length) log("output trims applied: %o", trimmed);
   return result;
 }
 
