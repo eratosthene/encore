@@ -12,13 +12,15 @@ interface PlaybackState {
   shuffle: boolean;
   repeat: string;
   connected: boolean;
+  // Soloist's auth_state.is_active: is this the active Spotify Connect device? null until known.
+  active: boolean | null;
 }
 
 const state = reactive<PlaybackState>({
   track: null, queue: [], playing: false,
   anchorMs: 0, anchorAt: 0, speed: 0,
   volume: null, shuffle: false, repeat: "off",
-  connected: false,
+  connected: false, active: null,
 });
 
 // A 500ms tick drives interpolated position without re-anchoring on every read.
@@ -29,6 +31,13 @@ function isStale(): boolean {
 }
 
 function onFrame(msg: any) {
+  // auth_state arrives when Soloist connects; device_changed when the active Spotify Connect
+  // device changes afterwards (Soloist does not re-send auth_state then). Both carry is_active.
+  if (msg.type === "auth_state") {
+    state.active = msg.logged_in === false ? false : typeof msg.is_active === "boolean" ? msg.is_active : state.active;
+  } else if (msg.type === "device_changed" && typeof msg.is_active === "boolean") {
+    state.active = msg.is_active;
+  }
   const t = readTrack(msg);
   if (t) state.track = t;
   const q = readQueue(msg);
@@ -47,13 +56,31 @@ let ws: WebSocket | null = null;
 let backoffMs = 1000;
 const BACKOFF_MAX_MS = 15000;
 let started = false;
+let failedConnects = 0; // consecutive sockets that closed without ever opening
+
+// The /screen page's token is minted per Encore start, so after Encore restarts a long-lived
+// kiosk page holds a dead token and every reconnect is rejected. Once connecting keeps failing,
+// look at what the server would serve now and reload only if its token has changed (never when
+// Encore is merely down, which would trade the page for a browser error screen).
+async function reloadIfTokenChanged(current: string) {
+  try {
+    const res = await fetch(location.pathname, { cache: "no-store" });
+    if (!res.ok) return;
+    const fresh = /"token":"([a-f0-9]+)"/.exec(await res.text())?.[1];
+    if (fresh && fresh !== current) location.reload();
+  } catch { /* Encore is down: keep retrying the socket */ }
+}
 
 function connect() {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  ws = new WebSocket(`${proto}//${location.host}/`);
-  ws.onopen = () => { state.connected = true; backoffMs = 1000; };
+  // The local touchscreen page (/screen) carries a per-boot token instead of a session cookie.
+  const token = (window as unknown as { __ENCORE_SCREEN__?: { token?: string } }).__ENCORE_SCREEN__?.token;
+  ws = new WebSocket(`${proto}//${location.host}/${token ? `?token=${encodeURIComponent(token)}` : ""}`);
+  let opened = false;
+  ws.onopen = () => { opened = true; failedConnects = 0; state.connected = true; backoffMs = 1000; };
   ws.onclose = () => {
     state.connected = false;
+    if (!opened && token && ++failedConnects >= 2) void reloadIfTokenChanged(token);
     // Freeze where playback had got to; the replayed state on reconnect re-anchors it.
     state.anchorMs = nowMs(state);
     state.anchorAt = Date.now();

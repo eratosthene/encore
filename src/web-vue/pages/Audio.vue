@@ -28,7 +28,7 @@ interface IcecastCfg {
   format: "mp3" | "aac" | "opus" | "vorbis"; bitrate: number; name: string; genre: string; description: string; sendTitles: boolean; public: boolean; listenUrl: string;
 }
 interface AudioCfg {
-  audio: { snapcast: boolean; outputs: string[]; outputDelays: Record<string, number>; icecast: IcecastCfg };
+  audio: { snapcast: boolean; outputs: string[]; outputDelays: Record<string, number>; outputTrims: Record<string, number>; icecast: IcecastCfg };
   streamName: string;
 }
 
@@ -168,6 +168,18 @@ async function copyIceUrl() {
 const uid = useId();
 const fieldId = (name: string) => `${uid}-${name}`;
 
+// Output level: a cut (dB) applied to the output's PipeWire sink before the DAC. The sink's
+// own default (a HiFiBerry DAC starts at -12 dB) applies until the operator sets one.
+const MIN_TRIM_DB = -40;
+const trimmable = (s: { id?: number; bluetooth?: true; airplay?: true; gone?: true }) => s.id !== undefined && !s.bluetooth && !s.airplay && !s.gone;
+const trimOf = (name: string): number =>
+  c.audio.outputTrims?.[name] ?? sinks.value.find((x) => x.name === name)?.defaultTrimDb ?? 0;
+function setTrim(name: string, v: string) {
+  if (!c.audio.outputTrims) c.audio.outputTrims = {};
+  c.audio.outputTrims[name] = Math.min(0, Math.max(MIN_TRIM_DB, Math.round(Number(v) * 2) / 2 || 0));
+}
+const dbText = (db: number) => (db === 0 ? "0 dB" : `−${Math.abs(db).toFixed(1).replace(/\.0$/, "")} dB`);
+
 const delayOf = (name: string) => c.audio.outputDelays[name] || 0;
 function setDelay(name: string, v: string) {
   c.audio.outputDelays[name] = Math.min(MAX_DELAY_MS, Math.max(0, Math.floor(Number(v) || 0)));
@@ -224,6 +236,22 @@ function setDelay(name: string, v: string) {
             :value="delayOf(s.name)"
             @input="setDelay(s.name, ($event.target as HTMLInputElement).value)"
           />
+        </div>
+        <div v-if="!isSnap(s) && isOn(s) && trimmable(s)" class="sub trim">
+          <label class="flabel" :for="fieldId(s.name + '-trim')">Output level</label>
+          <div class="trimrow">
+            <input
+              :id="fieldId(s.name + '-trim')"
+              type="range"
+              :min="MIN_TRIM_DB"
+              max="0"
+              step="0.5"
+              :value="trimOf(s.name)"
+              @input="setTrim(s.name, ($event.target as HTMLInputElement).value)"
+            />
+            <span class="trimval">{{ dbText(trimOf(s.name)) }}</span>
+          </div>
+          <div class="trimhint">A cut applied before the DAC, so a hot line output cannot overdrive the receiver. Applies on Save.</div>
         </div>
       </div>
 
@@ -372,6 +400,10 @@ function setDelay(name: string, v: string) {
 .sub { padding: 12px 14px; border-top: 1px solid var(--line); }
 .stream { max-width: 360px; width: 100%; }
 .delay { width: 160px; max-width: 100%; }
+.trimrow { display: flex; align-items: center; gap: 12px; }
+.trimrow input[type="range"] { flex: 1; accent-color: var(--ind); }
+.trimval { min-width: 64px; text-align: right; font-variant-numeric: tabular-nums; color: var(--dim); font-size: 13px; }
+.trimhint { margin-top: 4px; font-size: 12.5px; color: var(--dim); }
 
 .pill.ok { background: var(--ok-s); color: var(--ok); }
 .pill.warn { background: var(--warn-s); color: var(--warn); }
