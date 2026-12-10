@@ -15,6 +15,7 @@ jobs:
       due: ${{ steps.check.outputs.due }}
       snapserver: ${{ steps.check.outputs.snapserver }}
       s6: ${{ steps.check.outputs.s6 }}
+      airpipe: ${{ steps.check.outputs.airpipe }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -69,6 +70,9 @@ jobs:
           }
           check_release s6-overlay just-containers/s6-overlay S6_OVERLAY_VERSION s6 \
             s6-overlay-noarch.tar.xz s6-overlay-x86_64.tar.xz s6-overlay-aarch64.tar.xz s6-overlay-arm.tar.xz
+          # airpipe publishes no armhf build; the Dockerfile skips AirPlay there.
+          check_release airpipe kushuh/airpipe AIRPIPE_VERSION airpipe \
+            airpipe_@V@-1_amd64.deb airpipe_@V@-1_arm64.deb
 
           published=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .published_at 2>/dev/null || true)
           if [ -z "$published" ]; then
@@ -133,6 +137,20 @@ jobs:
             sed -i -E "s/^( +${target}\) +S6_ARCH=${asset}; +S6_SHA=)[0-9a-f]{64}/\1${sha}/" Dockerfile
           done
 
+      - name: Bump airpipe
+        if: needs.due.outputs.airpipe != ''
+        env:
+          VERSION: ${{ needs.due.outputs.airpipe }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sed -i -E "s/^ARG AIRPIPE_VERSION=.+$/ARG AIRPIPE_VERSION=${VERSION}/" Dockerfile
+          for arch in amd64 arm64; do
+            deb="airpipe_${VERSION}-1_${arch}.deb"
+            sha=$(gh api "repos/kushuh/airpipe/releases/tags/v${VERSION}" --jq ".assets[] | select(.name == \"${deb}\") | .digest // empty | ltrimstr(\"sha256:\")")
+            [ -n "$sha" ] || { echo "::error::no digest for ${deb}"; exit 1; }
+            sed -i -E "s/^ARG AIRPIPE_SHA256_${arch^^}=.+$/ARG AIRPIPE_SHA256_${arch^^}=${sha}/" Dockerfile
+          done
+
       - name: Update app dependencies
         run: |
           npx --yes npm-check-updates --upgrade
@@ -171,6 +189,7 @@ jobs:
           OUTCOME: ${{ steps.tests.outcome }}
           SNAPSERVER: ${{ needs.due.outputs.snapserver }}
           S6: ${{ needs.due.outputs.s6 }}
+          AIRPIPE: ${{ needs.due.outputs.airpipe }}
         run: |
           {
             echo "body<<EOF"
@@ -182,6 +201,10 @@ jobs:
             if [ -n "$S6" ]; then
               echo
               echo "Bumps s6-overlay to \`$S6\` ([release notes](https://github.com/just-containers/s6-overlay/releases/tag/v$S6))."
+            fi
+            if [ -n "$AIRPIPE" ]; then
+              echo
+              echo "Bumps airpipe to \`$AIRPIPE\` ([release notes](https://github.com/kushuh/airpipe/releases/tag/v$AIRPIPE))."
             fi
             echo
             if [ "$OUTCOME" = "success" ]; then
