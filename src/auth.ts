@@ -2,6 +2,7 @@ import type { IncomingMessage } from "node:http";
 import type { Config } from "./config.js";
 import { sessionUser } from "./session.js";
 import { safeStrEqual } from "./util.js";
+import { isLocalRequest, screenTokenValid } from "./screen.js";
 import type { ClientAuth } from "./wire-contract.js";
 
 const BEARER = "Bearer ";
@@ -63,6 +64,8 @@ export function resolveAuth(req: IncomingMessage, cfg: Config): { tier: AuthTier
   if (presented !== null) {
     if (tokenEquals(presented, cfg.proxy.token)) return { tier: "control", auth: "auth-token" };
     if (tokenEquals(presented, cfg.proxy.readonlyToken)) return { tier: "readonly", auth: "readonly-token" };
+    // The local touchscreen's per-boot token: control tier, but only from this machine (ADR-0037).
+    if (screenTokenValid(presented) && isLocalRequest(req)) return { tier: "control", auth: "screen-token" };
   }
   if (sessionUser(req, cfg)) return { tier: "control", auth: "session-cookie" };
   return { tier: "none", auth: null };

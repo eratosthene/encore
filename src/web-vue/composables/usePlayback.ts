@@ -50,7 +50,9 @@ let started = false;
 
 function connect() {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  ws = new WebSocket(`${proto}//${location.host}/`);
+  // The local touchscreen page (/screen) carries a per-boot token instead of a session cookie.
+  const token = (window as unknown as { __ENCORE_SCREEN__?: { token?: string } }).__ENCORE_SCREEN__?.token;
+  ws = new WebSocket(`${proto}//${location.host}/${token ? `?token=${encodeURIComponent(token)}` : ""}`);
   ws.onopen = () => { state.connected = true; backoffMs = 1000; };
   ws.onclose = () => {
     state.connected = false;
