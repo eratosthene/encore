@@ -23,6 +23,18 @@ import {
   systemBus,
 } from "./bluetooth.js";
 import { bluetoothView, selectedBluetoothMacs } from "./bluetooth-reconnect.js";
+import {
+  AirpipeError,
+  type AirpipeErrorKind,
+  cancelAirplayPairing,
+  forgetSpeaker,
+  getAirplayView,
+  setAirplaySettings,
+  setSpeakerActive,
+  setSpeakerOffset,
+  startPairing,
+  submitPin,
+} from "./airpipe.js";
 import { sessionFingerprint } from "./appcontrol.js";
 import { restartSnapserver, snapcastNeedsRestart } from "./snapserver.js";
 import { safeStrEqual } from "./util.js";
@@ -285,6 +297,41 @@ async function handlePipewireSinks(req: IncomingMessage, res: ServerResponse, cf
   }
 }
 
+const AIRPLAY_STATUS: Record<AirpipeErrorKind, number> = {
+  unavailable: 404,
+  "bad-request": 400,
+  "not-found": 404,
+  "needs-pairing": 422,
+  busy: 409,
+  failed: 502,
+};
+
+type AirplayAction = (body: Record<string, unknown>) => Promise<unknown>;
+const AIRPLAY_ACTIONS: Record<string, AirplayAction> = {
+  "/api/airplay/speaker": (b) => setSpeakerActive(b.name, b.active),
+  "/api/airplay/speaker/offset": (b) => setSpeakerOffset(b.name, b.latencyOffsetMs),
+  "/api/airplay/settings": (b) => setAirplaySettings({ latency: b.latency, idleTimeoutSecs: b.idleTimeoutSecs }),
+  "/api/airplay/forget": (b) => forgetSpeaker(b.name),
+  "/api/airplay/pair": (b) => startPairing(b.name, b.password),
+  "/api/airplay/pair/pin": (b) => submitPin(b.pin),
+  "/api/airplay/pair/cancel": async () => cancelAirplayPairing(),
+};
+
+async function handleAirplayAction(req: IncomingMessage, res: ServerResponse, action: AirplayAction): Promise<void> {
+  let body: Record<string, unknown> = {};
+  try {
+    const parsed = JSON.parse(await readBody(req));
+    if (parsed && typeof parsed === "object") body = parsed as Record<string, unknown>;
+  } catch {}
+  try {
+    const result = await action(body);
+    json(res, 200, { ok: true, ...(result && typeof result === "object" ? result : {}) });
+  } catch (err) {
+    const e = err instanceof AirpipeError ? err : new AirpipeError("failed", (err as Error).message);
+    json(res, AIRPLAY_STATUS[e.kind], { ok: false, error: e.message });
+  }
+}
+
 async function handleBluetooth(res: ServerResponse, cfg: Config): Promise<void> {
   const status = await listBluetooth();
   let sinks: PwSink[] = [];
@@ -532,6 +579,22 @@ export function handleWebRequest(
 
   if (path === "/api/pipewire-sinks" && method === "GET") {
     if (apiAuthed(req, res, cfg)) void handlePipewireSinks(req, res, cfg);
+    return true;
+  }
+
+  if (path === "/api/airplay" && method === "GET") {
+    if (apiAuthed(req, res, cfg)) {
+      getAirplayView().then(
+        (view) => json(res, 200, view),
+        (err) => json(res, 500, { error: (err as Error).message }),
+      );
+    }
+    return true;
+  }
+
+  const airplayAction = method === "POST" ? AIRPLAY_ACTIONS[path] : undefined;
+  if (airplayAction) {
+    if (apiAuthed(req, res, cfg)) void handleAirplayAction(req, res, airplayAction);
     return true;
   }
 

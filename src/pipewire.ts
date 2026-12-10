@@ -72,6 +72,7 @@ export function parseSinks(pwDumpJson: string, exclude: string[] = []): PwSink[]
     const desc = props["alsa.card_name"] ?? props["node.nick"] ?? props["node.description"] ?? name;
     const sink: PwSink = { name, description: String(desc) };
     if (props["device.api"] === "bluez5" || name.startsWith("bluez_output.")) sink.bluetooth = true;
+    if (name === "airpipe") sink.airplay = true;
     sinks.push(sink);
   }
   return sinks;

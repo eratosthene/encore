@@ -8,6 +8,8 @@ import ToggleSwitch from "../components/ToggleSwitch.vue";
 import SectionCard from "../components/SectionCard.vue";
 import LoadingState from "../components/LoadingState.vue";
 import BluetoothSection from "../components/BluetoothSection.vue";
+import AirplaySection from "../components/AirplaySection.vue";
+import { AIRPLAY_NODE, syncAirplayOutput } from "../lib/airplayOutput";
 import SecretRow from "../components/SecretRow.vue";
 import {
   PhBluetooth, PhBluetoothConnected, PhBroadcast, PhCheck, PhCopy, PhIdentificationCard, PhInfo, PhPlugsConnected, PhRadio, PhSpeakerHifi, PhWarning, PhWaveform,
@@ -54,6 +56,25 @@ async function refresh(force = false) {
 }
 onMounted(() => refresh());
 
+// A speaker was switched on or off in the AirPlay card. The AirPlay output follows it in
+// the (unsaved) draft: on with the first speaker, off with the last. The `airpipe` sink
+// only exists while a speaker is on and appears a few seconds after the service restarts,
+// so re-read the sink list a few times instead of waiting for the 30 s poll.
+let sinkRetry: ReturnType<typeof setTimeout> | undefined;
+function onAirplayChanged(activeCount: number) {
+  syncAirplayOutput(c.audio.outputs, activeCount);
+  clearTimeout(sinkRetry);
+  let tries = 0;
+  const poll = async () => {
+    await refresh(true);
+    const present = sinks.value.some((s) => s.name === AIRPLAY_NODE);
+    if (present === (activeCount > 0) || ++tries >= 6) return;
+    sinkRetry = setTimeout(poll, 2000);
+  };
+  void poll();
+}
+onBeforeUnmount(() => clearTimeout(sinkRetry));
+
 const { byMac, sinkEpoch, loaded: btLoaded } = useBluetooth();
 watch([btLoaded, sinkEpoch], (_now, [wasLoaded]) => { if (wasLoaded) void refresh(true); });
 
@@ -78,6 +99,7 @@ function kindOf(s: OutputRow) {
     const status = btDevice(s)?.status;
     return status === "no-sink" ? "Bluetooth speaker · connected, no audio sink" : "Bluetooth speaker · disconnected, reconnecting";
   }
+  if (s.airplay) return "AirPlay 2 · plays to the speakers switched on below";
   return s.bluetooth ? "Bluetooth speaker" : "Hardware sink";
 }
 
@@ -315,6 +337,7 @@ function setDelay(name: string, v: string) {
     <p v-else-if="loaded && sinksLoaded" class="empty">No PipeWire sinks reported. Is the audio path up?</p>
     <LoadingState v-else />
   </SectionCard>
+  <AirplaySection :output-on="c.audio.outputs.includes(AIRPLAY_NODE)" @active-changed="onAirplayChanged" />
   <BluetoothSection placement="docker" />
   </div>
 </template>
