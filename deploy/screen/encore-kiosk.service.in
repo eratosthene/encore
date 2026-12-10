@@ -1,0 +1,31 @@
+[Unit]
+Description=Encore touchscreen kiosk (@USER@)
+Documentation=https://github.com/applied-chaos/encore/blob/develop/deploy/screen/README.md
+After=network-online.target docker.service systemd-user-sessions.service
+Wants=docker.service
+# The kiosk owns virtual terminal 7.
+Conflicts=getty@tty7.service
+
+[Service]
+User=@USER@
+PAMName=login
+TTYPath=/dev/tty7
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=yes
+StandardInput=tty-fail
+StandardOutput=journal
+StandardError=journal
+Environment=XDG_RUNTIME_DIR=/run/user/@UID@
+# Wait for Encore (it starts after Docker) before opening the page, so the first paint is not an error.
+ExecStartPre=/bin/sh -c 'until curl -fs -o /dev/null http://127.0.0.1:@PORT@/screen; do sleep 2; done'
+ExecStart=/usr/bin/cage -s -- /usr/bin/chromium --kiosk --ozone-platform=wayland \
+  --user-data-dir=@HOME@/.cache/encore-kiosk --no-first-run --noerrdialogs --disable-infobars \
+  --password-store=basic --disable-session-crashed-bubble --overscroll-history-navigation=0 \
+  --disable-features=Translate,MediaRouter http://127.0.0.1:@PORT@/screen
+Restart=always
+RestartSec=3
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

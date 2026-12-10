@@ -6,6 +6,7 @@ import { createHmac } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import { detectArch, AcquisitionError, tarballUrl, binaryIsFresh, MAX_AGE_DAYS, acquireSoloist } from "./acquire.js";
 import { sameOrigin, resolveAuth } from "./auth.js";
+import { isLocalRequest, screenToken, screenTokenValid, screenApiAllowed, parseBacklightPercent, parsePowerAction, helperRequest, HelperError, MIN_BACKLIGHT_PERCENT } from "./screen.js";
 import { safeStrEqual, deferred } from "./util.js";
 import { makeLog } from "./log.js";
 import { backoffStep, BACKOFF_BASE, BACKOFF_MAX } from "./supervisor.js";
@@ -30,7 +31,7 @@ import { WebSocketServer, WebSocket, type RawData } from "ws";
 import { loadConfig, saveConfig, ensureSecrets, ConfigError, coerceBool, coerceInt, coerceFloat, maskConfig, configSummary, applyApiConfig, defaultConfig, soloistReady, hashPassword, verifyPassword, isPasswordHashed, MAX_OUTPUT_DELAY_MS, DEFAULT_OVERLAY, DEFAULT_SNAPSERVER_CONFIG, APPLY_STRATEGY, normalizeConfig, normalizeHexColor, icecastListenUrl, icecastListenerUrl, type ApplyStrategy, type Config } from "./config.js";
 import { renderSnapserverConf, snapStreamSource, writeSnapserverConf, renderConfToFileFromPath } from "./snapserver.js";
 import { signSession, verifySession, parseCookies, sessionUser, webConfigured, SESSION_COOKIE } from "./session.js";
-import { relayView, overlayBootstrap, listenBootstrap, handleWebRequest } from "./web.js";
+import { relayView, overlayBootstrap, listenBootstrap, screenBootstrap, handleWebRequest } from "./web.js";
 import { buildArgv, buildEnv, supervise, SoloistControl, Aborted } from "./supervisor.js";
 import { setPipewireDeviceOverride, setDockerMode, isDockerMode, getPipewireDeviceOverride } from "./runtime.js";
 import { parseMainArgs, applyRuntimeFlags, installShutdownHandlers, armShutdownWatchdog, SHUTDOWN_TIMEOUT_MS } from "./main.js";
@@ -46,6 +47,10 @@ import {
   generateFilterChainConf,
   reconcileOutputs,
   outputsNeedRelink,
+  applyOutputTrims,
+  listOutputTrims,
+  trimDbFor,
+  dbToLinear,
   SNAPCAST_KEY,
   DELAY_PREFIX,
   getSinkCache,
@@ -4578,6 +4583,316 @@ await test("unhandledRejection handler surfaces detached faults", async () => {
     caught instanceof Error && caught.message === "detached-boom",
     "detached rejection reaches the scoped handler",
   );
+});
+
+// ---------- /screen: the loopback-only screen tier (ADR-0037) ----------
+
+const screenLevelMod = await import(new URL("./web/screen-level.js", import.meta.url).href);
+const { effectivePercent, screenLevel, MIN_BACKLIGHT_PERCENT: MIN_BL } = screenLevelMod as {
+  effectivePercent(base: number, level: string, dim: number, idle: number): number;
+  screenLevel(s: { playing: boolean; lyricsOpen: boolean; nowMs: number; lastActivityMs: number; idleMs: number }): string;
+  MIN_BACKLIGHT_PERCENT: number;
+};
+
+const fakeLocal = (opts: { peer?: string; host?: string | undefined; headers?: Record<string, string>; url?: string } = {}): IncomingMessage => {
+  const headers: Record<string, string> = { ...(opts.headers ?? {}) };
+  if (opts.host !== undefined) headers.host = opts.host;
+  else if (!("host" in (opts.headers ?? {}))) headers.host = "127.0.0.1";
+  return { headers, url: opts.url ?? "/", socket: { remoteAddress: opts.peer ?? "127.0.0.1" } } as unknown as IncomingMessage;
+};
+
+await test("screen: isLocalRequest needs a loopback peer, no proxy headers and a loopback Host", async () => {
+  assert.equal(isLocalRequest(fakeLocal()), true, "plain loopback request");
+  assert.equal(isLocalRequest(fakeLocal({ peer: "::1", host: "localhost:8080" })), true, "IPv6 loopback + localhost:port");
+  assert.equal(isLocalRequest(fakeLocal({ peer: "::ffff:127.0.0.1", host: "[::1]:80" })), true, "mapped IPv4 + [::1]");
+  assert.equal(isLocalRequest(fakeLocal({ peer: "192.168.1.50" })), false, "LAN peer is not local");
+  assert.equal(isLocalRequest(fakeLocal({ host: "pispot.lan" })), false, "loopback peer with a LAN Host (a same-host proxy) is not local");
+  assert.equal(isLocalRequest(fakeLocal({ host: "" })), false, "empty Host");
+  for (const h of ["x-forwarded-for", "forwarded", "x-forwarded-host", "x-forwarded-proto", "x-real-ip"]) {
+    assert.equal(isLocalRequest(fakeLocal({ headers: { [h]: "203.0.113.9" } })), false, `${h} means a proxy is in front`);
+  }
+  assert.equal(isLocalRequest({ headers: { host: "127.0.0.1" }, socket: {} } as unknown as IncomingMessage), false, "no peer address");
+});
+
+await test("screen: the screen token grants control only to a local request", async () => {
+  const cfg = authCfg(CT, RT);
+  const withToken = (opts: Parameters<typeof fakeLocal>[0] = {}) =>
+    fakeLocal({ ...opts, url: `/?token=${screenToken}`, headers: { ...(opts.headers ?? {}) } });
+  assert.deepEqual(resolveAuth(withToken(), cfg), { tier: "control", auth: "screen-token" }, "local + screen token -> control");
+  assert.equal(resolveAuth(withToken({ peer: "192.168.1.50" }), cfg).tier, "none", "LAN peer with the token -> none");
+  assert.equal(resolveAuth(withToken({ headers: { "x-forwarded-for": "1.2.3.4" } }), cfg).tier, "none", "proxied request with the token -> none");
+  assert.equal(resolveAuth(fakeLocal({ url: "/?token=wrong" }), cfg).tier, "none", "local with a wrong token -> none");
+  assert.equal(resolveAuth(fakeLocal({ url: "/" }), cfg).tier, "none", "local with no token -> none");
+  assert.equal(resolveAuth(fakeLocal({ url: `/?token=${CT}` }), cfg).auth, "auth-token", "the real Auth Token still wins");
+  assert.equal(resolveAuth(fakeLocal({ url: `/?token=${RT}` }), cfg).auth, "readonly-token", "the Read-only Token is unchanged");
+  assert.ok(screenToken.length >= 32, "per-boot token is long enough");
+  assert.equal(screenTokenValid(""), false);
+  assert.equal(screenTokenValid(null), false);
+  assert.equal(screenTokenValid(screenToken + "x"), false);
+});
+
+await test("screen: API credentials come from x-screen-token or Bearer, from a local caller only", async () => {
+  assert.equal(screenApiAllowed(fakeLocal({ headers: { "x-screen-token": screenToken } })), true);
+  assert.equal(screenApiAllowed(fakeLocal({ headers: { authorization: `Bearer ${screenToken}` } })), true);
+  assert.equal(screenApiAllowed(fakeLocal({ headers: { "x-screen-token": "nope" } })), false);
+  assert.equal(screenApiAllowed(fakeLocal()), false, "no credential");
+  assert.equal(screenApiAllowed(fakeLocal({ peer: "10.0.0.2", headers: { "x-screen-token": screenToken } })), false, "remote caller");
+});
+
+await test("screen: backlight and power input validation", async () => {
+  assert.equal(parseBacklightPercent(50), 50);
+  assert.equal(parseBacklightPercent("75"), 75);
+  assert.equal(parseBacklightPercent(0), MIN_BACKLIGHT_PERCENT, "0 is clamped up so the screen cannot be blacked out");
+  assert.equal(parseBacklightPercent(250), 100);
+  assert.equal(parseBacklightPercent(12.6), 13);
+  assert.equal(parseBacklightPercent("abc"), null);
+  assert.equal(parseBacklightPercent(""), null);
+  assert.equal(parseBacklightPercent(undefined), null);
+  assert.equal(parsePowerAction("poweroff"), "poweroff");
+  assert.equal(parsePowerAction("reboot"), "reboot");
+  assert.equal(parsePowerAction("halt"), null, "only the whitelisted actions");
+  assert.equal(parsePowerAction("poweroff; rm -rf /"), null);
+  assert.equal(parsePowerAction(undefined), null);
+});
+
+await test("screen: backlight levels are percentages of the base brightness", async () => {
+  assert.equal(effectivePercent(100, "active", 50, 25), 100);
+  assert.equal(effectivePercent(100, "dim", 50, 25), 50);
+  assert.equal(effectivePercent(100, "idle", 50, 25), 25);
+  assert.equal(effectivePercent(60, "dim", 50, 25), 30, "dim is half of the user's base, not half of full");
+  assert.equal(effectivePercent(60, "idle", 50, 25), 15);
+  assert.equal(effectivePercent(10, "idle", 50, 25), MIN_BL, "the floor keeps the screen visible");
+  assert.equal(effectivePercent(NaN, "dim", 50, 25), 100, "garbage base never blacks the screen");
+  const base = { lyricsOpen: false, nowMs: 100_000, idleMs: 60_000 };
+  assert.equal(screenLevel({ ...base, playing: true, lastActivityMs: 99_000 }), "active", "recent activity");
+  assert.equal(screenLevel({ ...base, playing: true, lastActivityMs: 30_000 }), "dim", "playing and untouched for a minute");
+  assert.equal(screenLevel({ ...base, playing: false, lastActivityMs: 30_000 }), "idle", "paused and untouched");
+  assert.equal(screenLevel({ ...base, playing: true, lastActivityMs: 0, lyricsOpen: true }), "active", "lyrics hold full brightness");
+  assert.equal(screenLevel({ ...base, playing: false, lastActivityMs: 99_999 }), "active", "a touch wakes a paused screen");
+});
+
+await test("screen: helperRequest speaks one line each way over a unix socket", async () => {
+  const dir = tempDir("screend-");
+  const sock = join(dir, "helper.sock");
+  const seen: string[] = [];
+  const srv = createTcpServer((c) => {
+    c.setEncoding("utf8");
+    c.on("data", (d: string) => {
+      seen.push(d.trim());
+      const line = d.trim();
+      c.end(line.startsWith("brightness 50") ? "ok 128\n" : line === "poweroff" ? "ok\n" : "err not allowed\n");
+    });
+  });
+  await new Promise<void>((r) => srv.listen(sock, r));
+  try {
+    assert.equal(await helperRequest(sock, "brightness 50"), "128", "ok reply carries its payload");
+    assert.equal(await helperRequest(sock, "poweroff"), "", "bare ok");
+    await assert.rejects(helperRequest(sock, "reboot --now"), /not allowed/, "err reply rejects with the helper's message");
+    assert.equal(seen[0], "brightness 50");
+    await assert.rejects(helperRequest(sock, "poweroff\nrm -rf /"), HelperError, "newlines cannot smuggle a second command");
+    assert.ok(!seen.some((l) => l.includes("\n")), "one line per request");
+  } finally {
+    srv.close();
+  }
+  await assert.rejects(helperRequest(join(dir, "missing.sock"), "get"), /helper unavailable/, "no socket -> HelperError");
+});
+
+await test("screen config: defaults, clamping and round-trip", async () => {
+  const d = defaultConfig();
+  assert.deepEqual(
+    d.screen,
+    { enabled: true, theme: "dark", brightness: 100, dimPercent: 50, idlePercent: 25, idleMinutes: 1, helperSocket: "/run/encore-screen/helper.sock" },
+    "decided defaults: dark, 100/50/25 %, one minute",
+  );
+  const { dir, cfgPath } = freshConfigDir();
+  writeFileSync(cfgPath, readFileSync(cfgPath, "utf8") + "\nscreen:\n  theme: light\n  brightness: 500\n  dim_percent: 0\n  idle_percent: 20\n  idle_minutes: 9999\n  helper_socket: ''\n");
+  const c = loadConfig(cfgPath);
+  assert.equal(c.screen.theme, "light");
+  assert.equal(c.screen.brightness, 100, "brightness clamps to 100");
+  assert.equal(c.screen.dimPercent, 5, "dim clamps up to 5 so it never blacks out");
+  assert.equal(c.screen.idleMinutes, 120, "idle minutes clamps to 120");
+  assert.equal(c.screen.helperSocket, "/run/encore-screen/helper.sock", "blank socket -> default");
+  c.screen.brightness = 70;
+  saveConfig(cfgPath, c);
+  assert.equal(loadConfig(cfgPath).screen.brightness, 70, "round-trips through the Config File");
+  assert.match(readFileSync(cfgPath, "utf8"), /# hand-written comment that must survive a save/, "comments survive");
+  const next = applyApiConfig(c, { screen: { theme: "dark", idleMinutes: 3, bogus: 1 } });
+  assert.equal(next.screen.theme, "dark");
+  assert.equal(next.screen.idleMinutes, 3);
+  assert.equal(next.screen.brightness, 70, "untouched fields keep their value");
+  assert.equal((next.screen as any).bogus, undefined, "unknown keys are dropped");
+  assert.equal(APPLY_STRATEGY.screen.brightness, "live");
+  assert.equal(APPLY_STRATEGY.audio.outputTrims, "callback");
+});
+
+await test("audio output trims: parse, clamp to the half-dB, default per sink", async () => {
+  const { cfgPath } = freshConfigDir();
+  writeFileSync(cfgPath, readFileSync(cfgPath, "utf8") + "\naudio:\n  output_trims:\n    a: -12\n    b: -99\n    c: 5\n    d: -7.3\n");
+  const c = loadConfig(cfgPath);
+  assert.deepEqual(c.audio.outputTrims, { a: -12, b: -40, c: 0, d: -7.5 }, "cut-only, -40..0, nearest half dB");
+  assert.deepEqual(defaultConfig().audio.outputTrims, {}, "no trims by default");
+  assert.equal(dbToLinear(0), 1);
+  assert.equal(dbToLinear(-12), 0.251189);
+  assert.equal(dbToLinear(-6), 0.501187);
+  const dump = JSON.stringify([
+    { id: 55, info: { props: { "media.class": "Audio/Sink", "node.name": "alsa_output.platform-soc_sound.stereo-fallback", "alsa.card_name": "snd_rpi_hifiberry_dacplus" } } },
+    { id: 54, info: { props: { "media.class": "Audio/Sink", "node.name": "alsa_output.headphones", "alsa.card_name": "bcm2835 Headphones" } } },
+  ]);
+  const sinks = parseSinks(dump);
+  assert.equal(sinks[0].id, 55, "sink id is kept");
+  assert.equal(sinks[0].defaultTrimDb, -12, "a HiFiBerry defaults to -12 dB");
+  assert.equal(sinks[1].defaultTrimDb, undefined, "other sinks have no default trim");
+  const cfg = defaultConfig();
+  assert.equal(trimDbFor(cfg, sinks[0]), -12);
+  assert.equal(trimDbFor(cfg, sinks[1]), 0);
+  cfg.audio.outputTrims[sinks[0].name] = -20;
+  assert.equal(trimDbFor(cfg, sinks[0]), -20, "an operator value beats the default");
+  cfg.audio.outputTrims[sinks[1].name] = 0;
+  assert.equal(trimDbFor(cfg, sinks[1]), 0);
+});
+
+await test("audio output trims: applied to selected outputs through PipeWire only", async () => {
+  const dump = JSON.stringify([
+    { id: 55, info: { props: { "media.class": "Audio/Sink", "node.name": "dac", "alsa.card_name": "snd_rpi_hifiberry_dacplus" } } },
+    { id: 54, info: { props: { "media.class": "Audio/Sink", "node.name": "hp", "alsa.card_name": "bcm2835 Headphones" } } },
+    { id: 70, info: { props: { "media.class": "Audio/Sink", "node.name": "bluez_output.AA_BB_CC_DD_EE_FF.1", "device.api": "bluez5" } } },
+  ]);
+  const calls: string[] = [];
+  const run: Runner = async (cmd, args) => {
+    calls.push([cmd, ...args].join(" "));
+    return cmd === "pw-dump" ? dump : "";
+  };
+  const cfg = defaultConfig();
+  cfg.audio.outputs = ["dac", "bluez_output.AA_BB_CC_DD_EE_FF.1"];
+  const applied = await applyOutputTrims(cfg, run);
+  assert.deepEqual(applied, ["dac"], "only the selected hardware output; not the unselected sink, not Bluetooth");
+  assert.ok(calls.includes("pw-cli s 55 Props { channelVolumes: [ 0.251189, 0.251189 ] }"), "-12 dB as a linear channel volume");
+  assert.ok(!calls.some((c) => c.startsWith("amixer")), "no ALSA mixer");
+  cfg.audio.outputTrims.hp = -6;
+  calls.length = 0;
+  assert.deepEqual(await applyOutputTrims(cfg, run), ["dac", "hp"], "an explicit trim applies even to an unselected sink");
+  const views = await listOutputTrims(cfg, run);
+  assert.deepEqual(views.map((v) => [v.name, v.trimDb, v.defaultTrimDb]), [["dac", -12, -12], ["hp", -6, 0]], "slider view: trim and default per hardware sink");
+  const bad: Runner = async () => { throw new Error("no pipewire"); };
+  assert.deepEqual(await applyOutputTrims(cfg, bad), [], "an unreachable graph is a no-op, not a throw");
+});
+
+const screenWebCfg = () => {
+  const c = defaultConfig();
+  c.web.username = "u";
+  c.web.password = "p";
+  c.web.sessionSecret = "sess";
+  c.proxy.readonlyToken = "RO-TOKEN";
+  c.proxy.token = "CONTROL-SECRET";
+  return c;
+};
+const screenReq = (method: string, url: string, opts: { peer?: string; host?: string; headers?: Record<string, string>; body?: string } = {}) => {
+  const r = Readable.from(opts.body ? [Buffer.from(opts.body)] : []) as unknown as IncomingMessage & Record<string, unknown>;
+  r.method = method;
+  r.url = url;
+  r.headers = { host: opts.host ?? "127.0.0.1", ...(opts.headers ?? {}) };
+  (r as { socket: unknown }).socket = { remoteAddress: opts.peer ?? "127.0.0.1" };
+  return r as IncomingMessage;
+};
+
+await test("screen: /screen is local-only, never cached, and embeds only the screen token", async () => {
+  const cfg = screenWebCfg();
+  const path = join(tempDir("screen-"), "config.yaml");
+  const hit = (opts?: Parameters<typeof screenReq>[2]) => {
+    const r = fakeRes();
+    const handled = handleWebRequest(screenReq("GET", "/screen", opts), r as unknown as ServerResponse, cfg, path);
+    return { r, handled };
+  };
+  let h = hit();
+  assert.equal(h.handled, true);
+  assert.equal(h.r.statusCode, 200, "local request is served without a session");
+  assert.match(h.r.body, /window\.__ENCORE_SCREEN__=/, "bootstrap embedded");
+  assert.ok(h.r.body.includes(JSON.stringify(screenToken)), "the per-boot screen token is embedded");
+  assertNoLeak("screenBootstrap", h.r.body, ["CONTROL-SECRET", "RO-TOKEN", "sess", cfg.screen.helperSocket]);
+  assert.equal(h.r.headers["cache-control"], "no-store", "the token changes per boot, so no caching");
+  assert.equal(screenBootstrap(cfg).indexOf("</script>"), screenBootstrap(cfg).lastIndexOf("</script>"), "no </script> breakout");
+  h = hit({ peer: "192.168.1.50" });
+  assert.equal(h.r.statusCode, 404, "a LAN client gets a plain 404");
+  assert.ok(!h.r.body.includes(screenToken), "and never sees the token");
+  h = hit({ headers: { "x-forwarded-for": "203.0.113.9" } });
+  assert.equal(h.r.statusCode, 404, "a proxied request is not local");
+  h = hit({ host: "pispot.lan" });
+  assert.equal(h.r.statusCode, 404, "a non-loopback Host is not local");
+  cfg.screen.enabled = false;
+  h = hit();
+  assert.equal(h.r.statusCode, 404, "disabled in config -> 404 even locally");
+});
+
+await test("screen: /api/screen/* needs a local caller and the screen token", async () => {
+  const cfg = screenWebCfg();
+  const path = join(tempDir("screenapi-"), "config.yaml");
+  saveConfig(path, cfg);
+  const call = async (method: string, url: string, opts: Parameters<typeof screenReq>[2] = {}) => {
+    const r = fakeRes();
+    const handled = handleWebRequest(screenReq(method, url, opts), r as unknown as ServerResponse, cfg, path);
+    assert.equal(handled, true, `${method} ${url} handled`);
+    await r.done;
+    return r;
+  };
+  const tok = { "x-screen-token": screenToken };
+  assert.equal((await call("GET", "/api/screen/state", { peer: "192.168.1.50", headers: tok })).statusCode, 404, "remote caller: 404, token or not");
+  assert.equal((await call("GET", "/api/screen/state")).statusCode, 401, "local without a token: 401");
+  assert.equal((await call("GET", "/api/screen/state", { headers: { "x-screen-token": "bad" } })).statusCode, 401, "local with a bad token: 401");
+  assert.equal((await call("GET", "/api/screen/state", { headers: { authorization: "Bearer CONTROL-SECRET" } })).statusCode, 401, "the Auth Token is not the screen token");
+  const st = await call("GET", "/api/screen/state", { headers: tok });
+  assert.equal(st.statusCode, 200);
+  const body = JSON.parse(st.body);
+  assert.equal(body.screen.brightness, 100);
+  assert.equal(body.screen.helperSocket, undefined, "the helper socket path is not exposed");
+  assert.ok(Array.isArray(body.outputs));
+  assert.equal((await call("DELETE", "/api/screen/state", { headers: tok })).statusCode, 404, "unknown method/route");
+
+  const put = await call("PUT", "/api/screen/settings", { headers: tok, body: JSON.stringify({ theme: "light", brightness: 80, idleMinutes: 2, helperSocket: "/etc/passwd", enabled: false }) });
+  assert.equal(put.statusCode, 200);
+  assert.equal(cfg.screen.theme, "light", "applied to the live config");
+  assert.equal(cfg.screen.brightness, 80);
+  assert.equal(cfg.screen.idleMinutes, 2);
+  assert.equal(cfg.screen.helperSocket, "/run/encore-screen/helper.sock", "the page cannot repoint the helper socket");
+  assert.equal(cfg.screen.enabled, true, "nor disable the screen page");
+  assert.equal(loadConfig(path).screen.brightness, 80, "persisted");
+  assert.equal((await call("PUT", "/api/screen/settings", { headers: tok, body: "{nope" })).statusCode, 400, "bad JSON");
+
+  assert.equal((await call("PUT", "/api/screen/brightness", { headers: tok, body: JSON.stringify({ percent: "x" }) })).statusCode, 400, "non-numeric brightness");
+  cfg.screen.helperSocket = join(tempDir("nohelper-"), "none.sock");
+  assert.equal((await call("PUT", "/api/screen/brightness", { headers: tok, body: JSON.stringify({ percent: 40 }) })).statusCode, 502, "helper down -> 502");
+  assert.equal((await call("POST", "/api/screen/power", { headers: tok, body: JSON.stringify({ action: "halt" }) })).statusCode, 400, "only poweroff/reboot");
+  assert.equal((await call("POST", "/api/screen/power", { headers: tok, body: JSON.stringify({ action: "reboot" }) })).statusCode, 502, "helper down -> 502, never a silent success");
+  assert.equal((await call("PUT", "/api/screen/trim", { headers: tok, body: JSON.stringify({ node: "x" }) })).statusCode, 400, "trim needs a db");
+});
+
+await test("screen: brightness and power reach the helper as whitelisted lines", async () => {
+  const cfg = screenWebCfg();
+  const path = join(tempDir("screenhelper-"), "config.yaml");
+  saveConfig(path, cfg);
+  const sock = join(tempDir("screenhelper2-"), "h.sock");
+  const lines: string[] = [];
+  const srv = createTcpServer((c) => {
+    c.setEncoding("utf8");
+    c.on("data", (d: string) => { lines.push(d.trim()); c.end("ok\n"); });
+  });
+  await new Promise<void>((r) => srv.listen(sock, r));
+  cfg.screen.helperSocket = sock;
+  const tok = { "x-screen-token": screenToken };
+  try {
+    for (const [method, url, body, want] of [
+      ["PUT", "/api/screen/brightness", { percent: 0 }, "brightness 3"],
+      ["PUT", "/api/screen/brightness", { percent: 62.4 }, "brightness 62"],
+      ["POST", "/api/screen/power", { action: "poweroff" }, "poweroff"],
+    ] as const) {
+      const r = fakeRes();
+      handleWebRequest(screenReq(method, url, { headers: tok, body: JSON.stringify(body) }), r as unknown as ServerResponse, cfg, path);
+      await r.done;
+      assert.equal(r.statusCode, 200, `${url} ok`);
+      assert.equal(lines.at(-1), want, `${url} sends ${want}`);
+    }
+  } finally {
+    srv.close();
+  }
 });
 
 // Let any detached rejection reach the handler above before we tally — Node surfaces

@@ -12,13 +12,15 @@ interface PlaybackState {
   shuffle: boolean;
   repeat: string;
   connected: boolean;
+  // Soloist's auth_state.is_active: is this the active Spotify Connect device? null until known.
+  active: boolean | null;
 }
 
 const state = reactive<PlaybackState>({
   track: null, queue: [], playing: false,
   anchorMs: 0, anchorAt: 0, speed: 0,
   volume: null, shuffle: false, repeat: "off",
-  connected: false,
+  connected: false, active: null,
 });
 
 // A 500ms tick drives interpolated position without re-anchoring on every read.
@@ -29,6 +31,9 @@ function isStale(): boolean {
 }
 
 function onFrame(msg: any) {
+  if (msg.type === "auth_state") {
+    state.active = msg.logged_in === false ? false : typeof msg.is_active === "boolean" ? msg.is_active : state.active;
+  }
   const t = readTrack(msg);
   if (t) state.track = t;
   const q = readQueue(msg);
@@ -50,7 +55,9 @@ let started = false;
 
 function connect() {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  ws = new WebSocket(`${proto}//${location.host}/`);
+  // The local touchscreen page (/screen) carries a per-boot token instead of a session cookie.
+  const token = (window as unknown as { __ENCORE_SCREEN__?: { token?: string } }).__ENCORE_SCREEN__?.token;
+  ws = new WebSocket(`${proto}//${location.host}/${token ? `?token=${encodeURIComponent(token)}` : ""}`);
   ws.onopen = () => { state.connected = true; backoffMs = 1000; };
   ws.onclose = () => {
     state.connected = false;

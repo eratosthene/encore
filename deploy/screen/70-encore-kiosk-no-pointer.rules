@@ -1,0 +1,7 @@
+# Encore touchscreen kiosk: stop cage drawing a mouse pointer when no mouse is attached.
+# cage shows a pointer whenever the seat has any pointer device, and has no option to hide it.
+# On a Pi the HDMI port's CEC remote-control input ("vc4-hdmi", a pointing stick) is one, even
+# with nothing plugged in, so libinput is told to ignore it. A real USB mouse (or a keyboard's
+# mouse interface) is deliberately NOT ignored: plug one in for debugging and the pointer appears.
+# To undo: delete this file, then `sudo udevadm control --reload && sudo udevadm trigger`.
+SUBSYSTEM=="input", ATTRS{name}=="vc4-hdmi", ENV{LIBINPUT_IGNORE_DEVICE}="1"

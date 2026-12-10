@@ -6,7 +6,8 @@ import { ConfigError, MIN_PASSWORD_LENGTH, applyApiConfig, configSummary, hashPa
 import type { RelayStatus } from "./relay.js";
 import type { ExternalSnapcastStatus, IcecastStatus, ListenIcecast } from "./wire-contract.js";
 import type { SoloistControl } from "./supervisor.js";
-import { getSinkCache, refreshSinkCache, reconcileOutputs, listStandaloneSinks, listPipewireSinks } from "./pipewire.js";
+import { getSinkCache, refreshSinkCache, reconcileOutputs, listStandaloneSinks, listPipewireSinks, listOutputTrims, applyOutputTrims } from "./pipewire.js";
+import { HelperError, helperRequest, isLocalRequest, parseBacklightPercent, parsePowerAction, screenApiAllowed, screenToken } from "./screen.js";
 import type { PwSink } from "./wire-contract.js";
 import { isDockerMode } from "./runtime.js";
 import {
@@ -141,6 +142,121 @@ function serveListen(res: ServerResponse, cfg: Config): void {
   }
   html = html.replace("<!--__LISTEN_BOOTSTRAP__-->", () => listenBootstrap(cfg));
   res.writeHead(200, { "content-type": CONTENT_TYPES.html }).end(html);
+}
+
+// The kiosk page's bootstrap: the per-boot screen token (never the Auth Token), its own
+// settings, and the Overlay Config for the lyrics view. `<` is escaped so the JSON can't
+// break out of the <script> element.
+export function screenBootstrap(cfg: Config): string {
+  const { helperSocket: _helper, ...screen } = cfg.screen;
+  const payload = JSON.stringify({ token: screenToken, screen, overlay: cfg.overlay }).replace(/</g, "\\u003c");
+  return `<script>window.__ENCORE_SCREEN__=${payload};</script>`;
+}
+
+function serveScreen(res: ServerResponse, cfg: Config): void {
+  let html: string;
+  try {
+    html = readFileSync(resolve(WEB_ROOT, "screen.html"), "utf8");
+  } catch {
+    res.writeHead(404).end("Not found\n");
+    return;
+  }
+  html = html.replace("<!--__SCREEN_BOOTSTRAP__-->", () => screenBootstrap(cfg));
+  // The token changes on every process start, so the page must never be cached.
+  res.writeHead(200, { "content-type": CONTENT_TYPES.html, "cache-control": "no-store" }).end(html);
+}
+
+async function readJsonBody(req: IncomingMessage, res: ServerResponse): Promise<Record<string, unknown> | null> {
+  let raw: string;
+  try {
+    raw = await readBody(req);
+  } catch {
+    json(res, 413, { error: "body too large" });
+    return null;
+  }
+  try {
+    const body = raw.trim() === "" ? {} : JSON.parse(raw);
+    if (body && typeof body === "object" && !Array.isArray(body)) return body as Record<string, unknown>;
+  } catch {
+    /* fall through */
+  }
+  json(res, 400, { error: "invalid JSON" });
+  return null;
+}
+
+// The local touchscreen's API. Only a request that is really local AND carries the per-boot
+// screen token gets in; anything else sees a 404 for a remote caller and 401 for a bad token,
+// so a LAN client learns nothing. Returns true if it handled the request.
+function handleScreenApi(
+  req: IncomingMessage,
+  res: ServerResponse,
+  cfg: Config,
+  configPath: string,
+  path: string,
+  method: string,
+): boolean {
+  if (!path.startsWith("/api/screen/")) return false;
+  if (!cfg.screen.enabled || !isLocalRequest(req)) return res.writeHead(404).end("Not found\n"), true;
+  if (!screenApiAllowed(req)) return json(res, 401, { error: "unauthenticated" }), true;
+  void (async () => {
+    try {
+      if (path === "/api/screen/state" && method === "GET") {
+        const { helperSocket: _helper, ...screen } = cfg.screen;
+        const outputs = await listOutputTrims(cfg).catch(() => []);
+        return json(res, 200, { screen, outputs });
+      }
+      if (path === "/api/screen/settings" && method === "PUT") {
+        const body = await readJsonBody(req, res);
+        if (!body) return;
+        const allowed = ["theme", "brightness", "dimPercent", "idlePercent", "idleMinutes"];
+        const patch: Record<string, unknown> = {};
+        for (const k of allowed) if (k in body) patch[k] = body[k];
+        const next = applyApiConfig(cfg, { screen: patch });
+        saveConfig(configPath, next);
+        Object.assign(cfg, next);
+        const { helperSocket: _helper, ...screen } = cfg.screen;
+        return json(res, 200, { screen });
+      }
+      if (path === "/api/screen/brightness" && method === "PUT") {
+        const body = await readJsonBody(req, res);
+        if (!body) return;
+        const percent = parseBacklightPercent(body.percent);
+        if (percent === null) return json(res, 400, { error: "percent must be a number" });
+        await helperRequest(cfg.screen.helperSocket, `brightness ${percent}`);
+        return json(res, 200, { ok: true, percent });
+      }
+      if (path === "/api/screen/trim" && method === "PUT") {
+        const body = await readJsonBody(req, res);
+        if (!body) return;
+        const node = typeof body.node === "string" ? body.node : "";
+        const db = typeof body.db === "number" ? body.db : NaN;
+        if (!node || !Number.isFinite(db)) return json(res, 400, { error: "node and db are required" });
+        const known = await listOutputTrims(cfg);
+        if (!known.some((o) => o.name === node)) return json(res, 404, { error: "unknown output" });
+        const next = applyApiConfig(cfg, { audio: { outputTrims: { [node]: db } } });
+        saveConfig(configPath, next);
+        Object.assign(cfg, next);
+        await applyOutputTrims(cfg);
+        return json(res, 200, { outputs: await listOutputTrims(cfg) });
+      }
+      if (path === "/api/screen/power" && method === "POST") {
+        const body = await readJsonBody(req, res);
+        if (!body) return;
+        const action = parsePowerAction(body.action);
+        if (!action) return json(res, 400, { error: "action must be poweroff or reboot" });
+        log.warn("screen: %s requested from the touchscreen", action);
+        await helperRequest(cfg.screen.helperSocket, action);
+        return json(res, 200, { ok: true });
+      }
+      json(res, 404, { error: "not found" });
+    } catch (err) {
+      if (err instanceof ConfigError) return json(res, 400, { error: err.message });
+      if (err instanceof HelperError) return json(res, 502, { error: err.message });
+      log.error("screen api failed: %s", (err as Error).message);
+      json(res, 500, { error: "internal error" });
+    }
+  })();
+  return true;
 }
 
 // Relay config (never the Authorization value) plus live connection status.
@@ -445,6 +561,15 @@ export function handleWebRequest(
     serveListen(res, cfg);
     return true;
   }
+
+  // The local touchscreen: only for a request that really originates on this machine; a
+  // remote caller gets a plain 404 as if the page did not exist (ADR-0037).
+  if (path === "/screen" && method === "GET") {
+    if (!cfg.screen.enabled || !isLocalRequest(req)) return res.writeHead(404).end("Not found\n"), true;
+    serveScreen(res, cfg);
+    return true;
+  }
+  if (handleScreenApi(req, res, cfg, configPath, path, method)) return true;
 
   // Open (unauthenticated): the overlay embeds the Read-only Token server-side.
   if (path === "/overlay" && method === "GET") {

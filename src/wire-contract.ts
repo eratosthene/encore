@@ -7,7 +7,7 @@ export type SoloistState =
   | "expired-reacquiring"
   | "stopped";
 
-export type ClientAuth = "auth-token" | "readonly-token" | "session-cookie";
+export type ClientAuth = "auth-token" | "readonly-token" | "session-cookie" | "screen-token";
 
 export interface RelayStatus {
   enabled: boolean;
@@ -117,6 +117,8 @@ export interface PwSink {
   name: string;
   description: string;
   bluetooth?: true;
+  id?: number;            // PipeWire object id, used to set the sink's gain trim
+  defaultTrimDb?: number; // gain (dB) applied when the operator has not set one; absent = 0
 }
 
 const BLUEZ_SINK = /^bluez_output\.([0-9A-Fa-f]{2}(?:_[0-9A-Fa-f]{2}){5})(?:\.|$)/;
