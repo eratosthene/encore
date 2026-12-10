@@ -25,6 +25,7 @@ export default defineConfig({
         login: r("./src/web-vue/login.html"),
         setup: r("./src/web-vue/setup.html"),
         listen: r("./src/web-vue/listen.html"),
+        screen: r("./src/web-vue/screen.html"),
       },
     },
   },

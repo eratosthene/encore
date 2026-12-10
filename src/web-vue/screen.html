@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no" />
+    <title>Encore — Screen</title>
+    <!--__SCREEN_BOOTSTRAP__-->
+    <script>
+      // Apply the configured theme before first paint (dark unless the config says light).
+      try {
+        var b = window.__ENCORE_SCREEN__;
+        document.documentElement.dataset.theme = b && b.screen && b.screen.theme === "light" ? "light" : "dark";
+      } catch (e) { document.documentElement.dataset.theme = "dark"; }
+    </script>
+  </head>
+  <body>
+    <div id="app"></div>
+    <script type="module" src="/screen.ts"></script>
+  </body>
+</html>

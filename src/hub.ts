@@ -131,6 +131,10 @@ export class SoloistHub {
     const frame = decodeFrame(data, isBinary);
     if (frame) {
       if (STATE_EVENTS.has(frame.type)) this.latestState.set(frame.type, frame);
+      // Soloist sends auth_state when the connection opens, and its is_active is then current.
+      // A cached device_changed from before (a previous Soloist session) would replay after it
+      // and overwrite it with stale data, so drop it.
+      if (frame.type === "auth_state") this.latestState.delete("device_changed");
       for (const obs of this.observers) {
         try {
           obs(frame);

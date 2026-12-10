@@ -9,6 +9,7 @@ import SettingsSoloist from "./pages/settings/SettingsSoloist.vue";
 import SettingsSnapcast from "./pages/settings/SettingsSnapcast.vue";
 import SettingsRelay from "./pages/settings/SettingsRelay.vue";
 import SettingsListener from "./pages/settings/SettingsListener.vue";
+import SettingsScreen from "./pages/settings/SettingsScreen.vue";
 import SettingsWeb from "./pages/settings/SettingsWeb.vue";
 
 // Paths mirror web.ts APP_PATHS.
@@ -25,6 +26,7 @@ const routes: RouteRecordRaw[] = [
       { path: "snapcast", name: "settings-snapcast", component: SettingsSnapcast },
       { path: "webhooks", name: "settings-webhooks", component: Webhooks },
       { path: "listener", name: "settings-listener", component: SettingsListener },
+      { path: "screen", name: "settings-screen", component: SettingsScreen },
       { path: "relay", name: "settings-relay", component: SettingsRelay },
       { path: "web", name: "settings-web", component: SettingsWeb },
     ],
