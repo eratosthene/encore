@@ -12,13 +12,15 @@ interface PlaybackState {
   shuffle: boolean;
   repeat: string;
   connected: boolean;
+  // Soloist's auth_state.is_active: is this the active Spotify Connect device? null until known.
+  active: boolean | null;
 }
 
 const state = reactive<PlaybackState>({
   track: null, queue: [], playing: false,
   anchorMs: 0, anchorAt: 0, speed: 0,
   volume: null, shuffle: false, repeat: "off",
-  connected: false,
+  connected: false, active: null,
 });
 
 // A 500ms tick drives interpolated position without re-anchoring on every read.
@@ -29,6 +31,9 @@ function isStale(): boolean {
 }
 
 function onFrame(msg: any) {
+  if (msg.type === "auth_state") {
+    state.active = msg.logged_in === false ? false : typeof msg.is_active === "boolean" ? msg.is_active : state.active;
+  }
   const t = readTrack(msg);
   if (t) state.track = t;
   const q = readQueue(msg);

@@ -32,8 +32,13 @@ function notice(text: string) {
 }
 
 // ---------- playback ----------
-const track = computed(() => state.track);
+// When another device is the active Spotify Connect device Soloist still reports that device's
+// playback, so show "nothing playing" instead of a stranger's track (auth_state.is_active).
+const idle = computed(() => state.active === false);
+const track = computed(() => (idle.value ? null : state.track));
 const connected = computed(() => state.connected);
+const ready = computed(() => state.connected && !idle.value);
+const playing = computed(() => !idle.value && state.playing);
 const duration = computed(() => track.value?.durationMs ?? 0);
 const trackKey = computed(() => (track.value ? track.value.uri || `${track.value.artist}|${track.value.title}` : ""));
 const artStyle = computed(() => (track.value?.art ? { backgroundImage: `url("${encodeURI(track.value.art)}")` } : {}));
@@ -54,7 +59,7 @@ function onVolume(e: Event) {
   sendCommand("set_volume", { volume: Number((e.target as HTMLInputElement).value) });
 }
 function togglePlay() {
-  sendCommand(state.playing ? "pause" : "play");
+  sendCommand(playing.value ? "pause" : "play");
 }
 function cycleRepeat() {
   const next = state.repeat === "off" ? "context" : state.repeat === "context" ? "track" : "off";
@@ -138,6 +143,9 @@ watch(trackKey, async (key) => {
   }
 }, { immediate: true });
 
+// Another device took over playback: leave the lyrics view too.
+watch(idle, (v) => { if (v) lyricsOpen.value = false; });
+
 // A lookup that finds nothing (or fails) turns the view back off with a short message.
 watch(lyricsState, (st) => {
   if (!lyricsOpen.value || (st !== "none" && st !== "error")) return;
@@ -166,9 +174,9 @@ const now = ref(Date.now());
 const lastActivity = ref(Date.now());
 const touch = () => { lastActivity.value = Date.now(); };
 watch(trackKey, touch);
-watch(() => state.playing, (p) => { if (p) touch(); });
+watch(playing, (p) => { if (p) touch(); });
 const level = computed(() => screenLevel({
-  playing: state.playing,
+  playing: playing.value,
   lyricsOpen: lyricsOpen.value || sheetOpen.value,
   nowMs: now.value,
   lastActivityMs: lastActivity.value,
@@ -234,30 +242,30 @@ onBeforeUnmount(() => {
         </template>
         <template v-else>
           <div class="title">Nothing playing</div>
-          <div class="artist">Start something from Spotify</div>
+          <div class="artist">{{ idle ? "Choose this device in Spotify to play here" : "Start something from Spotify" }}</div>
         </template>
 
         <div class="seek">
           <span class="t">{{ fmtTime(shownMs) }}</span>
-          <input type="range" aria-label="Position" min="0" :max="duration || 1" step="1000" :value="shownMs" :disabled="!connected || !duration" @input="onSeekInput" @change="onSeekChange" />
+          <input type="range" aria-label="Position" min="0" :max="duration || 1" step="1000" :value="shownMs" :disabled="!ready || !duration" @input="onSeekInput" @change="onSeekChange" />
           <span class="t r">{{ fmtTime(duration) }}</span>
         </div>
 
         <div class="transport">
-          <button type="button" class="tb sm" :class="{ on: state.shuffle }" aria-label="Shuffle" :disabled="!connected" @click="sendCommand('set_shuffle', { enabled: !state.shuffle })"><PhShuffle :size="28" weight="bold" /></button>
-          <button type="button" class="tb" aria-label="Previous track" :disabled="!connected" @click="sendCommand('skip_prev')"><PhSkipBack :size="36" weight="fill" /></button>
-          <button type="button" class="tb play" :aria-label="state.playing ? 'Pause' : 'Play'" :disabled="!connected" @click="togglePlay">
-            <PhPause v-if="state.playing" :size="44" weight="fill" /><PhPlay v-else :size="44" weight="fill" />
+          <button type="button" class="tb sm" :class="{ on: state.shuffle }" aria-label="Shuffle" :disabled="!ready" @click="sendCommand('set_shuffle', { enabled: !state.shuffle })"><PhShuffle :size="28" weight="bold" /></button>
+          <button type="button" class="tb" aria-label="Previous track" :disabled="!ready" @click="sendCommand('skip_prev')"><PhSkipBack :size="36" weight="fill" /></button>
+          <button type="button" class="tb play" :aria-label="playing ? 'Pause' : 'Play'" :disabled="!ready" @click="togglePlay">
+            <PhPause v-if="playing" :size="44" weight="fill" /><PhPlay v-else :size="44" weight="fill" />
           </button>
-          <button type="button" class="tb" aria-label="Next track" :disabled="!connected" @click="sendCommand('skip_next')"><PhSkipForward :size="36" weight="fill" /></button>
-          <button type="button" class="tb sm" :class="{ on: state.repeat !== 'off' }" :aria-label="`Repeat: ${state.repeat}`" :disabled="!connected" @click="cycleRepeat">
+          <button type="button" class="tb" aria-label="Next track" :disabled="!ready" @click="sendCommand('skip_next')"><PhSkipForward :size="36" weight="fill" /></button>
+          <button type="button" class="tb sm" :class="{ on: state.repeat !== 'off' }" :aria-label="`Repeat: ${state.repeat}`" :disabled="!ready" @click="cycleRepeat">
             <PhRepeatOnce v-if="state.repeat === 'track'" :size="28" weight="bold" /><PhRepeat v-else :size="28" weight="bold" />
           </button>
         </div>
 
         <div class="vol">
           <PhSpeakerSimpleX v-if="volume === 0" :size="26" weight="fill" /><PhSpeakerSimpleHigh v-else :size="26" weight="fill" />
-          <input type="range" aria-label="Volume" min="0" max="100" step="1" :value="volume" :disabled="!connected" @change="onVolume" />
+          <input type="range" aria-label="Volume" min="0" max="100" step="1" :value="volume" :disabled="!ready" @change="onVolume" />
           <span class="t r">{{ volume }}</span>
         </div>
       </div>
@@ -271,11 +279,11 @@ onBeforeUnmount(() => {
       <div class="mini">
         <div class="mini-meta" v-if="track"><b>{{ track.title }}</b> <span>{{ track.artist }}</span></div>
         <div class="mini-btns">
-          <button type="button" class="tb" aria-label="Previous track" :disabled="!connected" @click="sendCommand('skip_prev')"><PhSkipBack :size="32" weight="fill" /></button>
-          <button type="button" class="tb play sm2" :aria-label="state.playing ? 'Pause' : 'Play'" :disabled="!connected" @click="togglePlay">
-            <PhPause v-if="state.playing" :size="36" weight="fill" /><PhPlay v-else :size="36" weight="fill" />
+          <button type="button" class="tb" aria-label="Previous track" :disabled="!ready" @click="sendCommand('skip_prev')"><PhSkipBack :size="32" weight="fill" /></button>
+          <button type="button" class="tb play sm2" :aria-label="playing ? 'Pause' : 'Play'" :disabled="!ready" @click="togglePlay">
+            <PhPause v-if="playing" :size="36" weight="fill" /><PhPlay v-else :size="36" weight="fill" />
           </button>
-          <button type="button" class="tb" aria-label="Next track" :disabled="!connected" @click="sendCommand('skip_next')"><PhSkipForward :size="32" weight="fill" /></button>
+          <button type="button" class="tb" aria-label="Next track" :disabled="!ready" @click="sendCommand('skip_next')"><PhSkipForward :size="32" weight="fill" /></button>
         </div>
         <div class="bar" aria-hidden="true"><i :style="{ width: duration ? `${Math.min(100, (shownMs / duration) * 100)}%` : '0%' }"></i></div>
       </div>
