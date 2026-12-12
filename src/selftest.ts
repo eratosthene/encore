@@ -4702,12 +4702,27 @@ await test("airpipe: per-speaker delay is read from devices and set via set-spea
     const v = await getAirplayView(f.run);
     assert.equal(v.speakers.find((s) => s.name === "Office Roku")?.latencyOffsetMs, 120);
     assert.equal(v.speakers.find((s) => s.name === "Den Roku")?.latencyOffsetMs, 0, "unknown speaker defaults to 0");
-    await setSpeakerOffset("Office Roku", -40, f.run);
-    assert.deepEqual(f.calls.at(-1), ["config", "set-speaker", "--", "Office Roku", "latency_offset_ms", "-40"]);
+    await setSpeakerOffset("Office Roku", -40, f.run, f.restart, 0);
+    assert.deepEqual(f.calls.find((c) => c[1] === "set-speaker"), ["config", "set-speaker", "--", "Office Roku", "latency_offset_ms", "-40"]);
+    assert.equal(f.restarts(), 1, "sole active speaker: one restart reconnects it");
+    assert.equal(f.calls.filter((c) => ["add", "remove"].includes(c[0])).length, 0);
     for (const bad of [1001, -1001, 1.5, "10", NaN]) {
-      await assert.rejects(setSpeakerOffset("Office Roku", bad, f.run), (e: AirpipeError) => e.kind === "bad-request", String(bad));
+      await assert.rejects(setSpeakerOffset("Office Roku", bad, f.run, f.restart, 0), (e: AirpipeError) => e.kind === "bad-request", String(bad));
     }
-    await assert.rejects(setSpeakerOffset("", 10, f.run), (e: AirpipeError) => e.kind === "bad-request");
+    await assert.rejects(setSpeakerOffset("", 10, f.run, f.restart, 0), (e: AirpipeError) => e.kind === "bad-request");
+  });
+});
+
+await test("airpipe: saving a delay reconnects an active speaker, leaves an inactive one alone", async () => {
+  await withDocker(async () => {
+    const group = fakeAirpipe(["Office Roku", "Den Roku"]);
+    await setSpeakerOffset("Office Roku", 50, group.run, group.restart, 0);
+    assert.deepEqual(group.calls.filter((c) => ["add", "remove"].includes(c[0])), [["remove", "--", "Office Roku"], ["add", "--", "Office Roku"]]);
+    assert.equal(group.restarts(), 0, "group keeps playing: live reload only");
+    const off = fakeAirpipe(["Den Roku"]);
+    await setSpeakerOffset("Office Roku", 50, off.run, off.restart, 0);
+    assert.equal(off.calls.filter((c) => ["add", "remove"].includes(c[0])).length, 0);
+    assert.equal(off.restarts(), 0);
   });
 });
 
