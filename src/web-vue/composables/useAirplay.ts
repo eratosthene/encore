@@ -9,24 +9,34 @@ const loaded = ref(false);
 let users = 0;
 let timer: ReturnType<typeof setInterval> | undefined;
 let inflight: Promise<void> | null = null;
+// Bumped by every POST: a read that began before a write may predate it, so it is
+// neither reused by a later refresh() nor allowed to overwrite the view.
+let epoch = 0;
+let inflightEpoch = -1;
 
 function refresh(): Promise<void> {
+  if (inflight && inflightEpoch !== epoch) inflight = null;
+  const mine = (inflightEpoch = epoch);
   inflight ??= (async () => {
     try {
       const res = await fetch("/api/airplay", { credentials: "same-origin" });
-      if (res.ok) view.value = await res.json();
+      if (res.ok) {
+        const next = await res.json();
+        if (mine === epoch) view.value = next;
+      }
       else if (!loaded.value) view.value = EMPTY;
     } catch {
       if (!loaded.value) view.value = EMPTY;
     } finally {
       loaded.value = true;
-      inflight = null;
+      if (mine === inflightEpoch) inflight = null;
     }
   })();
   return inflight;
 }
 
 export async function airplayPost(path: string, body?: object): Promise<{ ok: boolean; error?: string; needsPin?: boolean }> {
+  epoch++;
   try {
     const res = await fetch(path, {
       method: "POST", credentials: "same-origin",

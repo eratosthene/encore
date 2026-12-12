@@ -115,7 +115,10 @@ async function saveOffset(s: AirplaySpeaker, raw: string) {
   failure.value = null;
   const res = await airplayPost("/api/airplay/speaker/offset", { name: s.name, latencyOffsetMs: ms });
   if (!res.ok) failure.value = { title: `Couldn't set the delay for ${s.name}.`, message: res.error ?? "" };
-  else offsetSaved.value = s.name;
+  else {
+    s.latencyOffsetMs = ms; // show the saved value at once; the re-read below confirms it
+    offsetSaved.value = s.name;
+  }
   await refresh();
 }
 
