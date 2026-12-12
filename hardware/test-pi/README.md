@@ -9,10 +9,16 @@ rebuilt or undone.
 ```
 piswitch/   Pi Switch soft-shutdown service (script, systemd unit, installer)
 tuning/     apply.sh / revert.sh for every change made to stock Raspberry Pi OS
+touchscreen-kiosk.md   the Chromium kiosk for Encore's /screen page, its helper and udev rule
+screen-plan.md         the build plan for that page
 ```
 
-Encore itself runs in Docker (`~/encore/docker-compose.yml`, image `encore:test`, host
-network). That is covered by `docs/agents/deploy.md`, not here.
+**Current status:** the Pi Switch is bypassed (the screen has its own supply and the
+`piswitch` service is disabled); soft power-off now lives on the touchscreen. See
+`touchscreen-kiosk.md`. The Pi Switch notes below are kept as a record.
+
+Encore itself runs in Docker (`~/encore/docker-compose.yml`, host network; the image is the
+CI-built `ghcr.io/eratosthene/encore:develop` or a local `encore:screen`). That is covered by `docs/agents/deploy.md`, not here.
 
 ## Pi Switch (`piswitch/`)
 
@@ -76,8 +82,9 @@ Boot time was about 85 s of userspace before these changes (NetworkManager 32 s,
 
 ## Known issues
 
-- Chronic under-voltage (`vcgencmd get_throttled` = `0x50005`) with the original supply. A
-  5V/3A supply was ordered; recheck once fitted.
+- Under-voltage was chronic with the Pi Switch in the power path (`0x50005`) and cleared when
+  it was bypassed and the screen put on its own supply. `get_throttled` can still show a
+  historical `0x70000` after power events; recheck once the ordered 5V/3A supply is fitted.
 - journald is volatile on Raspberry Pi OS (`Storage=volatile`), so logs vanish at every
   shutdown. `/var/log/piswitch.log` is the exception.
 - `docs/agents/deploy.md` still says Pi 4 / Armbian; this Pi is a 3B on Raspberry Pi OS.
