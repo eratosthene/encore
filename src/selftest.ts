@@ -47,6 +47,9 @@ import {
   generateFilterChainConf,
   reconcileOutputs,
   outputsNeedRelink,
+  parseLinks,
+  bluetoothInputNodes,
+  routeBluetoothInputs,
   applyOutputTrims,
   listOutputTrims,
   trimDbFor,
@@ -76,6 +79,8 @@ import {
   scanTiming,
   startScan,
 } from "./bluetooth.js";
+import { startBluetoothReceiver, RECEIVER_AGENT_PATH, parseReceiver, buildFrame, frameChanged, serviceAllowed, receiverName } from "./bluetooth-receiver.js";
+import type { BluetoothReceiverFrame } from "./wire-contract.js";
 import { startBluetoothReconnector, bluetoothView, selectedBluetoothMacs, IDLE_CHECK_MS, RECONNECT_BASE_MS, RECONNECT_MAX_MS } from "./bluetooth-reconnect.js";
 import dbus from "dbus-next";
 import { spawn } from "node:child_process";
@@ -2600,6 +2605,235 @@ await test("outputsNeedRelink + delay child respawns after it exits", async () =
   await reconcileOutputs(delayedCfg, { run, spawn: spawner, retries: 1, intervalMs: 0 });
   assert.equal(spawned, 2, "a dead delay child is respawned on the next reconcile");
   await reconcileOutputs({ ...delayedCfg, audio: { ...delayedCfg.audio, outputDelays: {} } } as Config, { run, spawn: spawner, retries: 1, intervalMs: 0 });
+});
+
+// ---------- Bluetooth receiver (ADR-0038) ----------
+
+await test("pipewire: parseLinks maps each output port to the nodes it feeds", () => {
+  const out = [
+    "soloist-sink:monitor_FL", "  |-> alsa_x:playback_FL", "  |-> Spotify:playback_FL",
+    "bluez_input.AA_BB.2:output_FL", "  |-> soloist-sink:playback_FL",
+    "bluez_input.AA_BB.2:output_FR",
+  ].join("\n");
+  const links = parseLinks(out);
+  assert.deepEqual([...links.get("soloist-sink:monitor_FL")!].sort(), ["Spotify", "alsa_x"]);
+  assert.deepEqual([...links.get("bluez_input.AA_BB.2:output_FL")!], ["soloist-sink"]);
+  assert.equal(links.get("bluez_input.AA_BB.2:output_FR")!.size, 0, "an unlinked port is present with no targets");
+  assert.deepEqual(bluetoothInputNodes(links), ["bluez_input.AA_BB.2"], "only bluez_input nodes, once each");
+});
+
+await test("pipewire: routeBluetoothInputs links a phone to soloist-sink and unlinks everything else", async () => {
+  const cmds: string[] = [];
+  const graph = [
+    "bluez_input.AA_BB.2:output_FL", "  |-> alsa_jack:playback_FL",
+    "bluez_input.AA_BB.2:output_FR", "  |-> soloist-sink:playback_FR",
+    "soloist-sink:monitor_FL", "  |-> alsa_x:playback_FL",
+  ].join("\n");
+  const run: Runner = async (_c, args) => { cmds.push(args.join(" ")); return args[0] === "-o" ? graph : ""; };
+  assert.deepEqual(await routeBluetoothInputs(run), ["bluez_input.AA_BB.2"]);
+  assert.ok(cmds.includes("-d bluez_input.AA_BB.2:output_FL alsa_jack:playback_FL"), "the jack link is removed");
+  assert.ok(cmds.includes("bluez_input.AA_BB.2:output_FL soloist-sink:playback_FL"), "FL is linked to the sink");
+  assert.ok(!cmds.some((c) => c.includes("output_FR") && !c.startsWith("-o")), "FR was already right, so untouched");
+  const settled: Runner = async () => "bluez_input.AA_BB.2:output_FL\n  |-> soloist-sink:playback_FL\nbluez_input.AA_BB.2:output_FR\n  |-> soloist-sink:playback_FR\n";
+  assert.deepEqual(await routeBluetoothInputs(settled), [], "nothing to do once routed");
+});
+
+await test("pipewire: outputsNeedRelink notices a delay filter whose output leg was dropped", async () => {
+  const delayed = { audio: { snapcast: false, outputs: ["alsa_y"], outputDelays: { alsa_y: 100 }, externalSnapcast: { mode: "off" }, icecast: { enabled: false } }, streamName: "Spotify" } as unknown as Config;
+  const tok = [...buildDelayTokens({ alsa_y: 100 }).values()][0];
+  const inNode = `input.${DELAY_PREFIX}${tok}`;
+  const outNode = `output.${DELAY_PREFIX}${tok}`;
+  const run = (links: string): Runner => async (_c, args) => (args[0] === "-i" ? "alsa_y:playback_FL\n" : args.includes("-l") ? links : "");
+  const firstLeg = `soloist-sink:monitor_FL\n  |-> ${inNode}:input_FL\n`;
+  assert.equal(await outputsNeedRelink(delayed, run(`${firstLeg}${outNode}:output_FL\n`)), true, "filter output unlinked -> relink");
+  assert.equal(await outputsNeedRelink(delayed, run(`${firstLeg}${outNode}:output_FL\n  |-> alsa_y:playback_FL\n`)), false, "both legs present -> fine");
+  assert.equal(await outputsNeedRelink(delayed, run(firstLeg)), false, "filter not up yet (no output ports) is left to reconcile");
+});
+
+await test("hub: setProxyFrame broadcasts and is replayed to a client that connects later", () => {
+  const hub = new SoloistHub("ws://127.0.0.1:1");
+  const mk = () => ({ readyState: 1, sent: [] as string[], send(d: string) { this.sent.push(d); } });
+  const early = mk();
+  hub.register(early as never, { tier: "full" } as never);
+  hub.setProxyFrame({ type: "bluetooth_receiver", enabled: true });
+  assert.equal(JSON.parse(early.sent.at(-1)!).enabled, true, "connected clients get it live");
+  hub.setProxyFrame({ type: "bluetooth_receiver", enabled: false });
+  const late = mk();
+  hub.register(late as never, { tier: "full" } as never);
+  assert.deepEqual(late.sent.map((s) => JSON.parse(s).enabled), [false], "a later client gets only the latest frame");
+});
+
+const rv = (signature: string, value: unknown) => new dbus.Variant(signature, value);
+const PHONE = "/org/bluez/hci0/dev_08_8B_C8_66_A1_C1";
+const phoneObjects = (o: { connected?: boolean; trusted?: boolean; streaming?: boolean; status?: string } = {}): Record<string, Record<string, Record<string, dbus.Variant>>> => ({
+  "/org/bluez/hci0": { "org.bluez.Adapter1": { Address: rv("s", "00:11:22:33:44:55"), Powered: rv("b", true) } },
+  [PHONE]: {
+    "org.bluez.Device1": {
+      Address: rv("s", "08:8B:C8:66:A1:C1"), Alias: rv("s", "Pixel 8a"), Paired: rv("b", true), Trusted: rv("b", o.trusted ?? false),
+      Connected: rv("b", o.connected ?? true), UUIDs: rv("as", ["0000110a-0000-1000-8000-00805f9b34fb"]),
+    },
+  },
+  "/org/bluez/hci0/dev_11_22_33_44_55_66": {
+    "org.bluez.Device1": { Address: rv("s", "11:22:33:44:55:66"), Alias: rv("s", "JBL"), Paired: rv("b", true), Connected: rv("b", true), UUIDs: rv("as", ["0000110b-0000-1000-8000-00805f9b34fb"]) },
+  },
+  ...(o.streaming ? { [`${PHONE}/sep4/fd3`]: { "org.bluez.MediaTransport1": { State: rv("s", "active") } } } : {}),
+  ...(o.status ? {
+    [`${PHONE}/player0`]: {
+      "org.bluez.MediaPlayer1": {
+        Status: rv("s", o.status), Position: rv("u", 12000),
+        Track: rv("a{sv}", { Title: rv("s", "Karma Police"), Artist: rv("s", "Radiohead"), Album: rv("s", "OK Computer"), Duration: rv("u", 261000) }),
+      },
+    },
+  } : {}),
+});
+
+await test("receiver: parseReceiver finds phones (A2DP sources) only, with transport and player state", () => {
+  const snap = parseReceiver(phoneObjects({ streaming: true, status: "playing" }) as never);
+  assert.equal(snap.phones.length, 1, "the speaker (an A2DP sink) is not a phone");
+  const p = snap.phones[0];
+  assert.deepEqual([p.name, p.connected, p.streaming], ["Pixel 8a", true, true]);
+  assert.deepEqual(p.player?.track, { title: "Karma Police", artist: "Radiohead", album: "OK Computer", durationMs: 261000 });
+  assert.equal(p.player?.positionMs, 12000);
+  const idle = parseReceiver(phoneObjects({ connected: false }) as never).phones[0];
+  assert.deepEqual([idle.connected, idle.streaming, idle.player], [false, false, null]);
+  assert.deepEqual(parseReceiver({} as never), { adapter: null, powered: false, phones: [] }, "no adapter");
+  const unpaired = phoneObjects();
+  unpaired[PHONE]["org.bluez.Device1"].Paired = rv("b", false);
+  assert.equal(parseReceiver(unpaired as never).phones.length, 0, "an unpaired phone is not listed");
+});
+
+await test("receiver: buildFrame and frameChanged", () => {
+  const snapshot = parseReceiver(phoneObjects({ streaming: true, status: "playing" }) as never);
+  const f = (now: number, pos = 12000) => buildFrame({ available: true, enabled: true, name: "pispot-bt", error: null,
+    snapshot: { ...snapshot, phones: [{ ...snapshot.phones[0], player: { ...snapshot.phones[0].player!, positionMs: pos } }] }, now });
+  const a = f(1000);
+  assert.deepEqual([a.type, a.streaming, a.playing, a.device, a.canControl, a.track?.title], ["bluetooth_receiver", true, true, "Pixel 8a", true, "Karma Police"]);
+  assert.equal(frameChanged(null, a), true, "the first frame is always sent");
+  assert.equal(frameChanged(a, f(2000, 13000)), false, "playing on schedule: nothing to say");
+  assert.equal(frameChanged(a, f(2000, 40000)), true, "a seek is sent");
+  assert.equal(frameChanged(a, { ...f(2000, 13000), playing: false }), true, "a state change is sent");
+  const noPlayer = buildFrame({ available: true, enabled: true, name: "x", error: null, now: 0,
+    snapshot: { ...snapshot, phones: [{ ...snapshot.phones[0], player: null }] } });
+  assert.deepEqual([noPlayer.playing, noPlayer.canControl, noPlayer.track], [true, false, null], "streaming with no AVRCP player counts as playing, uncontrollable");
+});
+
+await test("receiver: the agent's object path is a valid D-Bus path (letters, digits, underscore)", () => {
+  assert.match(RECEIVER_AGENT_PATH, /^(\/[A-Za-z0-9_]+)+$/);
+});
+
+await test("receiver: the agent approves only what a phone needs; the name is '<device>-bt'", () => {
+  assert.equal(serviceAllowed("0000110B-0000-1000-8000-00805F9B34FB"), true, "A2DP sink");
+  assert.equal(serviceAllowed("0000110e-0000-1000-8000-00805f9b34fb"), true, "AVRCP");
+  assert.equal(serviceAllowed("0000110a-0000-1000-8000-00805f9b34fb"), true, "A2DP source: the phone's end, which BlueZ asks about");
+  assert.equal(serviceAllowed("0000110d-0000-1000-8000-00805f9b34fb"), true, "advanced audio distribution");
+  assert.equal(serviceAllowed("0000111f-0000-1000-8000-00805f9b34fb"), false, "hands-free is refused");
+  assert.equal(receiverName(" pispot "), "pispot-bt");
+  assert.equal(receiverName(""), "", "no device name: keep the host's own");
+});
+
+function fakeBluez(objects: Record<string, Record<string, Record<string, dbus.Variant>>>, failOn?: (call: string) => Error | null) {
+  const calls: string[] = [];
+  const show = (_k: string, v: unknown) => (v instanceof dbus.Variant ? `${v.signature}:${JSON.stringify(v.value)}` : v);
+  const bus = {
+    on() {}, disconnect() {}, export() {}, unexport() {},
+    async getProxyObject(_name: string, path: string) {
+      return { getInterface: (iface: string) => new Proxy({}, { get: (_t, method: string) => async (...args: unknown[]) => {
+        const call = `${path} ${iface}.${method} ${JSON.stringify(args, show)}`;
+        calls.push(call);
+        const err = failOn?.(call);
+        if (err) throw err;
+        return method === "GetManagedObjects" ? objects : undefined;
+      } }) };
+    },
+  };
+  return { bus: bus as unknown as dbus.MessageBus, calls };
+}
+const noTimer = { setTimer: () => 0, clearTimer: () => {} };
+const fakeHub = () => {
+  const frames: BluetoothReceiverFrame[] = [];
+  const injected: Record<string, unknown>[] = [];
+  return { frames, injected, setProxyFrame: (f: never) => { frames.push(f); }, inject: (m: Record<string, unknown>) => { injected.push(m); } };
+};
+
+await test("receiver: switching on makes the adapter named, discoverable and pairable, with an agent", async () => {
+  const { bus, calls } = fakeBluez(phoneObjects({ connected: false }));
+  const hub = fakeHub();
+  const rx = startBluetoothReceiver(hub, { connect: () => bus, deviceName: () => "pispot", route: async () => {}, ...noTimer });
+  try {
+    const frame = await rx.setEnabled(true);
+    assert.deepEqual([frame.enabled, frame.name, frame.error], [true, "pispot-bt", null]);
+    const has = (s: string) => assert.ok(calls.some((c) => c.includes(s)), `expected a call containing ${s}\n${calls.join("\n")}`);
+    has('org.bluez.AgentManager1.RegisterAgent ["/org/encore/bluetooth/receiver_agent","NoInputNoOutput"]');
+    has('Adapter1","Alias","s:\\"pispot-bt\\""');
+    has('Adapter1","Pairable","b:true"');
+    has('Adapter1","Discoverable","b:true"');
+    assert.equal(hub.frames.at(-1)!.enabled, true, "the frame reaches clients");
+  } finally { rx.stop(); }
+});
+
+await test("receiver: a phone starting to stream pauses Spotify once and has its audio routed", async () => {
+  const objects = phoneObjects({ connected: true });
+  const { bus } = fakeBluez(objects);
+  const hub = fakeHub();
+  let routed = 0;
+  const rx = startBluetoothReceiver(hub, { connect: () => bus, deviceName: () => "pispot", route: async () => { routed++; }, ...noTimer });
+  try {
+    await rx.setEnabled(true);
+    assert.equal(hub.injected.length, 0, "connected but not streaming: Spotify is left alone");
+    Object.assign(objects, phoneObjects({ connected: true, streaming: true, status: "playing" }));
+    await rx.tick();
+    assert.deepEqual(hub.injected, [{ type: "command", command: "pause" }], "Spotify is paused");
+    assert.equal(routed, 1);
+    const f = hub.frames.at(-1)!;
+    assert.deepEqual([f.streaming, f.playing, f.device, f.track?.artist], [true, true, "Pixel 8a", "Radiohead"]);
+    await rx.tick();
+    assert.equal(hub.injected.length, 1, "not paused again while it keeps streaming");
+  } finally { rx.stop(); }
+});
+
+await test("receiver: transport buttons drive the phone's player", async () => {
+  const objects = phoneObjects({ connected: true, streaming: true, status: "playing" });
+  const { bus, calls } = fakeBluez(objects);
+  const rx = startBluetoothReceiver(fakeHub(), { connect: () => bus, deviceName: () => "pispot", route: async () => {}, ...noTimer });
+  try {
+    await assert.rejects(() => rx.control("next"), /off/, "refused while the receiver is off");
+    await rx.setEnabled(true);
+    await rx.control("next");
+    await rx.control("pause");
+    assert.ok(calls.some((c) => c.startsWith(`${PHONE}/player0 org.bluez.MediaPlayer1.Next`)));
+    assert.ok(calls.some((c) => c.startsWith(`${PHONE}/player0 org.bluez.MediaPlayer1.Pause`)));
+  } finally { rx.stop(); }
+});
+
+await test("receiver: switching off hides the adapter, drops the agent and un-trusts and disconnects phones", async () => {
+  const { bus, calls } = fakeBluez(phoneObjects({ connected: true, trusted: true }));
+  const hub = fakeHub();
+  const rx = startBluetoothReceiver(hub, { connect: () => bus, deviceName: () => "pispot", route: async () => {}, ...noTimer });
+  try {
+    await rx.setEnabled(true);
+    calls.length = 0;
+    const frame = await rx.setEnabled(false);
+    assert.equal(frame.enabled, false);
+    const has = (s: string) => assert.ok(calls.some((c) => c.includes(s)), `expected a call containing ${s}\n${calls.join("\n")}`);
+    has('Adapter1","Discoverable","b:false"');
+    has('Adapter1","Pairable","b:false"');
+    has('Adapter1","Alias","s:\\"\\""');
+    has("AgentManager1.UnregisterAgent");
+    has(`${PHONE} org.freedesktop.DBus.Properties.Set ["org.bluez.Device1","Trusted","b:false"]`);
+    has(`${PHONE} org.bluez.Device1.Disconnect`);
+    assert.ok(!calls.some((c) => c.includes("dev_11_22_33_44_55_66")), "a speaker is never touched");
+  } finally { rx.stop(); }
+});
+
+await test("receiver: a blocked adapter fails with its reason and leaves nothing half-open", async () => {
+  const { bus } = fakeBluez(phoneObjects(), (c) => (c.includes('"Powered"') ? new Error("Blocked through rfkill") : null));
+  const hub = fakeHub();
+  const rx = startBluetoothReceiver(hub, { connect: () => bus, deviceName: () => "pispot", route: async () => {}, ...noTimer });
+  try {
+    await assert.rejects(() => rx.setEnabled(true), /rfkill/);
+    const f = rx.frame();
+    assert.deepEqual([f.enabled, /rfkill/.test(f.error ?? "")], [false, true]);
+  } finally { rx.stop(); }
 });
 
 const entity = (name: string, artist: string, album: string, durationMs: number, covers: { url: string; size: string }[] = []) => ({

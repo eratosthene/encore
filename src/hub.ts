@@ -93,6 +93,15 @@ export class SoloistHub {
     if (conn && conn.readyState === WebSocket.OPEN) conn.send(data, { binary: isBinary });
   }
 
+  // A proxy-originated state frame that new clients should also receive on connect, like the
+  // upstream state in latestState (e.g. the Bluetooth receiver's). Replaces the previous frame
+  // of the same type and broadcasts it.
+  setProxyFrame(frame: { type: string } & Record<string, unknown>): void {
+    const raw = JSON.stringify(frame);
+    this.latestState.set(frame.type, { type: frame.type, message: frame, raw });
+    this.broadcastMessage(frame);
+  }
+
   // Push a proxy-originated message (not from upstream) to every connected client —
   // e.g. live overlay-config updates so open overlays restyle on save.
   broadcastMessage(obj: Record<string, unknown>): void {

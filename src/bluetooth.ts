@@ -10,12 +10,12 @@ const A2DP_SINK_UUID = "0000110b-0000-1000-8000-00805f9b34fb";
 const BLUEZ_TIMEOUT_MS = 3000;
 const UNAVAILABLE: BluetoothStatus = { available: false, devices: [] };
 
-type Props = Record<string, dbus.Variant>;
-type Managed = Record<string, Record<string, Props>>;
+export type Props = Record<string, dbus.Variant>;
+export type Managed = Record<string, Record<string, Props>>;
 
 export const systemBus: BusConnect = () => dbus.systemBus();
 
-function lowestIndexAdapter(objects: Managed): string | null {
+export function lowestIndexAdapter(objects: Managed): string | null {
   const index = (p: string) => Number(/hci(\d+)$/.exec(p)?.[1] ?? Infinity);
   const adapters = Object.keys(objects)
     .filter((p) => "org.bluez.Adapter1" in objects[p])
@@ -26,7 +26,7 @@ function lowestIndexAdapter(objects: Managed): string | null {
 const COD_AUDIO_SERVICE = 0x200000;
 const COD_MAJOR_AUDIO_VIDEO = 0x04;
 
-function uuidsOf(d: Props): string[] {
+export function uuidsOf(d: Props): string[] {
   return (d.UUIDs?.value as string[] | undefined) ?? [];
 }
 
@@ -47,7 +47,7 @@ function devicesOn(objects: Managed, adapter: string): Props[] {
     .map(([, ifaces]) => ifaces["org.bluez.Device1"]);
 }
 
-function displayName(d: Props): string {
+export function displayName(d: Props): string {
   return String(d.Alias?.value || d.Name?.value || "");
 }
 

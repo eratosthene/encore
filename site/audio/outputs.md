@@ -65,6 +65,26 @@ Host requirements:
 Disconnecting the speaker removes its output; one you switched on is kept in the list
 as **(not detected)** and skipped until it reconnects.
 
+## Playing from your phone (Bluetooth receiver)
+
+Encore can also work the other way round: your phone plays through Encore's speakers over
+Bluetooth, with no Spotify involved. The audio goes into the same place Spotify's does, so it
+reaches every output you've switched on.
+
+1. Switch the receiver on: the Bluetooth button on the touchscreen, or **Bluetooth receiver**
+   on **Audio Outputs** (in standalone mode, under **Settings › Soloist**). It is off until you do.
+2. On your phone, pair with the name shown there. It's your Spotify device name with `-bt` on the
+   end, for example `pispot-bt`. Nothing asks for a passkey.
+3. Play something. It pauses Spotify, and the track and artist appear on the touchscreen, with
+   previous, play/pause and next controlling the phone.
+
+While the receiver is on, anyone in range can pair with it, so switch it off when you're done.
+Switching it off disconnects your phone and stops it reconnecting by itself. If the receiver
+won't switch on and says Bluetooth is blocked, the host has Bluetooth turned off with rfkill;
+unblock it on the host (`rfkill unblock bluetooth`).
+
+The phone controls its own volume, and Bluetooth sends no album art.
+
 ## AirPlay 2 speakers and TVs
 
 Encore can play to AirPlay 2 receivers, including many Roku TVs and players, using
