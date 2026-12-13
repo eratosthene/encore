@@ -1089,6 +1089,32 @@ await test("Hub read-only drop + state replay, against a real in-process upstrea
 });
 
 
+await test("Hub: a fresh auth_state drops a stale cached device_changed from the replay", async () => {
+  const upstream = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+  await once(upstream, "listening");
+  const port = (upstream.address() as { port: number }).port;
+  const hub = new SoloistHub(`ws://127.0.0.1:${port}`);
+  void hub.run();
+  const [conn] = (await once(upstream, "connection")) as [WebSocket];
+  const cachedCount = async (n: number) => { for (let i = 0; i < 400 && seen < n; i++) await new Promise((r) => setTimeout(r, 5)); };
+  let seen = 0;
+  hub.observe(() => { seen++; });
+  const fake = () => ({ readyState: WebSocket.OPEN, sent: [] as unknown[], send(d: unknown) { this.sent.push(d); } });
+  conn.send('{"type":"auth_state","logged_in":true,"is_active":false}');
+  conn.send('{"type":"device_changed","is_active":true}');
+  await cachedCount(2);
+  const a = fake();
+  hub.register(a as unknown as WebSocket, meta());
+  assert.deepEqual(a.sent, ['{"type":"auth_state","logged_in":true,"is_active":false}', '{"type":"device_changed","is_active":true}'], "both replay while device_changed is the newer");
+  conn.send('{"type":"auth_state","logged_in":true,"is_active":false}');
+  await cachedCount(3);
+  const b = fake();
+  hub.register(b as unknown as WebSocket, meta());
+  assert.deepEqual(b.sent, ['{"type":"auth_state","logged_in":true,"is_active":false}'], "a newer auth_state drops the older device_changed");
+  hub.stop();
+  upstream.close();
+});
+
 await test("reconnectLoop heartbeat drops a connection that stops answering pings", async () => {
   const silent = new WebSocketServer({ host: "127.0.0.1", port: 0, autoPong: false });
   await once(silent, "listening");
