@@ -248,13 +248,18 @@ export async function setAirplaySettings(
 }
 
 // Per-speaker delay (airpipe's latency_offset_ms) to line this speaker up with the others
-// in the group. airpipe applies it at the speaker's next connection, so it is saved now
-// and takes effect after the next pause/reconnect (or a service restart, which we do not
-// force here: it would drop the whole group).
+// in the group. airpipe reads it only when a speaker connects, so after saving it we
+// reconnect the speaker if it is switched on: off then on (a live reload that leaves the
+// rest of the group playing), or one service restart when it is the only speaker, since
+// emptying the list would otherwise drop the sink twice.
+export const RECONNECT_PAUSE_MS = 1500;
+
 export async function setSpeakerOffset(
   name: unknown,
   ms: unknown,
   run: AirpipeRunner = defaultRun,
+  restart: ServiceRestarter = defaultRestart,
+  pauseMs: number = RECONNECT_PAUSE_MS,
 ): Promise<void> {
   if (typeof name !== "string" || !name.trim()) throw new AirpipeError("bad-request", "speaker name required");
   if (typeof ms !== "number" || !Number.isInteger(ms) || ms < -MAX_OFFSET_MS || ms > MAX_OFFSET_MS) {
@@ -262,6 +267,12 @@ export async function setSpeakerOffset(
   }
   if (!(await airpipeAvailable(run))) throw new AirpipeError("unavailable", "AirPlay isn't available in this install");
   await run(["config", "set-speaker", "--", name, "latency_offset_ms", String(ms)]);
+  const active = parseSettings(await run(["config", "--json"])).speakers;
+  if (!active.some((n) => sameName(n, name))) return;
+  if (active.length === 1) return restart();
+  await run(["remove", "--", name]);
+  await new Promise((r) => setTimeout(r, pauseMs));
+  await run(["add", "--", name]);
 }
 
 export async function forgetSpeaker(

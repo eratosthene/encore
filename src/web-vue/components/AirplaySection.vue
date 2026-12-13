@@ -183,7 +183,7 @@ function stateText(s: AirplaySpeaker): string {
           <label class="flabel" :for="`ap-off-${s.id}`">Delay (ms)</label>
           <input :id="`ap-off-${s.id}`" class="field delay" type="number" min="-1000" max="1000" step="10"
             :value="s.latencyOffsetMs" @change="saveOffset(s, ($event.target as HTMLInputElement).value)" />
-          <span class="stamp">{{ offsetSaved === s.name ? "Saved. Applies when the speaker next reconnects." : "Delays this speaker relative to the others." }}</span>
+          <span class="stamp">{{ offsetSaved === s.name ? "Saved. The speaker reconnects to apply it." : "Delays this speaker relative to the others." }}</span>
         </div>
         <div v-if="s.lastError && s.active" class="hint warn inrow"><PhWarning :size="16" weight="fill" /><div class="grow">{{ s.lastError }}</div></div>
       </div>
