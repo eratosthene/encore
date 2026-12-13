@@ -8,6 +8,7 @@ import ToggleSwitch from "../components/ToggleSwitch.vue";
 import SectionCard from "../components/SectionCard.vue";
 import LoadingState from "../components/LoadingState.vue";
 import BluetoothSection from "../components/BluetoothSection.vue";
+import BluetoothReceiverSection from "../components/BluetoothReceiverSection.vue";
 import AirplaySection from "../components/AirplaySection.vue";
 import { AIRPLAY_NODE, syncAirplayOutput } from "../lib/airplayOutput";
 import SecretRow from "../components/SecretRow.vue";
@@ -367,6 +368,7 @@ function setDelay(name: string, v: string) {
   </SectionCard>
   <AirplaySection :output-on="c.audio.outputs.includes(AIRPLAY_NODE)" @active-changed="onAirplayChanged" />
   <BluetoothSection placement="docker" />
+  <BluetoothReceiverSection />
   </div>
 </template>
 

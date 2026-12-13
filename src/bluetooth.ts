@@ -11,12 +11,12 @@ const BLUEZ_TIMEOUT_MS = 3000;
 const UNAVAILABLE: BluetoothStatus = { available: false, devices: [] };
 
 // dbus-native unmarshals variants as plain values, so a property is just its value.
-type Props = Record<string, unknown>;
-type Managed = Record<string, Record<string, Props>>;
+export type Props = Record<string, unknown>;
+export type Managed = Record<string, Record<string, Props>>;
 
 export const systemBus: BusConnect = () => dbusSystemBus();
 
-function lowestIndexAdapter(objects: Managed): string | null {
+export function lowestIndexAdapter(objects: Managed): string | null {
   const index = (p: string) => Number(/hci(\d+)$/.exec(p)?.[1] ?? Infinity);
   const adapters = Object.keys(objects)
     .filter((p) => "org.bluez.Adapter1" in objects[p])
@@ -27,7 +27,7 @@ function lowestIndexAdapter(objects: Managed): string | null {
 const COD_AUDIO_SERVICE = 0x200000;
 const COD_MAJOR_AUDIO_VIDEO = 0x04;
 
-function uuidsOf(d: Props): string[] {
+export function uuidsOf(d: Props): string[] {
   return (d.UUIDs as string[] | undefined) ?? [];
 }
 
@@ -48,7 +48,7 @@ function devicesOn(objects: Managed, adapter: string): Props[] {
     .map(([, ifaces]) => ifaces["org.bluez.Device1"]);
 }
 
-function displayName(d: Props): string {
+export function displayName(d: Props): string {
   return String(d.Alias || d.Name || "");
 }
 
