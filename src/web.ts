@@ -9,6 +9,7 @@ import type { SoloistControl } from "./supervisor.js";
 import { getSinkCache, refreshSinkCache, reconcileOutputs, listStandaloneSinks, listPipewireSinks, listOutputTrims, applyOutputTrims } from "./pipewire.js";
 import { HelperError, helperRequest, isLocalRequest, parseBacklightPercent, parsePowerAction, screenApiAllowed, screenToken } from "./screen.js";
 import type { PwSink } from "./wire-contract.js";
+import { RECEIVER_ACTIONS, type ReceiverAction } from "./wire-contract.js";
 import { isDockerMode } from "./runtime.js";
 import {
   BluetoothError,
@@ -24,6 +25,7 @@ import {
   systemBus,
 } from "./bluetooth.js";
 import { bluetoothView, selectedBluetoothMacs } from "./bluetooth-reconnect.js";
+import { getReceiver } from "./bluetooth-receiver.js";
 import {
   AirpipeError,
   type AirpipeErrorKind,
@@ -251,6 +253,20 @@ function handleScreenApi(
         await applyOutputTrims(cfg);
         return json(res, 200, { outputs: await listOutputTrims(cfg) });
       }
+      if (path === "/api/screen/receiver" && method === "GET") {
+        const receiver = getReceiver();
+        return receiver ? json(res, 200, receiver.frame()) : json(res, 404, { error: "not running" });
+      }
+      if (path === "/api/screen/receiver" && method === "PUT") {
+        const body = await readJsonBody(req, res);
+        if (!body) return;
+        return await receiverSetEnabled(res, body);
+      }
+      if (path === "/api/screen/receiver/control" && method === "POST") {
+        const body = await readJsonBody(req, res);
+        if (!body) return;
+        return await receiverControl(res, body);
+      }
       if (path === "/api/screen/power" && method === "POST") {
         const body = await readJsonBody(req, res);
         if (!body) return;
@@ -291,7 +307,12 @@ const BLUETOOTH_ACTIONS: Record<string, BluetoothAction> = {
   "/api/bluetooth/pair": (address, fingerprint) => pairBluetooth(address, systemBus, fingerprint),
   "/api/bluetooth/connect": (address) => connectBluetooth(address),
   "/api/bluetooth/disconnect": (address) => disconnectBluetooth(address),
-  "/api/bluetooth/forget": (address) => forgetBluetooth(address),
+  "/api/bluetooth/forget": async (address) => {
+    await forgetBluetooth(address);
+    // The receiver only polls BlueZ while on; refresh its phone list so a forgotten phone
+    // disappears from the UI at once.
+    await getReceiver()?.sync().catch(() => {});
+  },
 };
 
 const BLUETOOTH_STATUS: Record<BluetoothErrorKind, number> = {
@@ -310,6 +331,31 @@ function sendBluetoothFailure(res: ServerResponse, err: unknown): void {
     error: e.message,
     ...(e.kind === "cancelled" ? { cancelled: true } : {}),
   });
+}
+
+// The Bluetooth receiver (ADR-0039). Shared by the web session API and the touchscreen API.
+async function receiverSetEnabled(res: ServerResponse, body: Record<string, unknown>): Promise<void> {
+  const receiver = getReceiver();
+  if (!receiver) return json(res, 404, { ok: false, error: "The Bluetooth receiver is not running" });
+  if (typeof body.enabled !== "boolean") return json(res, 400, { ok: false, error: "enabled must be true or false" });
+  try {
+    json(res, 200, { ok: true, receiver: await receiver.setEnabled(body.enabled) });
+  } catch (err) {
+    sendBluetoothFailure(res, err);
+  }
+}
+
+async function receiverControl(res: ServerResponse, body: Record<string, unknown>): Promise<void> {
+  const receiver = getReceiver();
+  if (!receiver) return json(res, 404, { ok: false, error: "The Bluetooth receiver is not running" });
+  const action = (RECEIVER_ACTIONS as readonly unknown[]).includes(body.action) ? (body.action as ReceiverAction) : null;
+  if (!action) return json(res, 400, { ok: false, error: `action must be one of ${RECEIVER_ACTIONS.join(", ")}` });
+  try {
+    await receiver.control(action);
+    json(res, 200, { ok: true });
+  } catch (err) {
+    sendBluetoothFailure(res, err);
+  }
 }
 
 async function handleBluetoothAction(
@@ -720,6 +766,26 @@ export function handleWebRequest(
   const airplayAction = method === "POST" ? AIRPLAY_ACTIONS[path] : undefined;
   if (airplayAction) {
     if (apiAuthed(req, res, cfg)) void handleAirplayAction(req, res, airplayAction);
+    return true;
+  }
+
+  if (path === "/api/bluetooth/receiver" && method === "GET") {
+    if (apiAuthed(req, res, cfg)) {
+      const receiver = getReceiver();
+      if (receiver) json(res, 200, receiver.frame());
+      else json(res, 404, { error: "not running" });
+    }
+    return true;
+  }
+
+  if ((path === "/api/bluetooth/receiver" || path === "/api/bluetooth/receiver/control") && method === "POST") {
+    if (apiAuthed(req, res, cfg)) {
+      void (async () => {
+        const body = await readJsonBody(req, res);
+        if (!body) return;
+        await (path === "/api/bluetooth/receiver" ? receiverSetEnabled(res, body) : receiverControl(res, body));
+      })();
+    }
     return true;
   }
 

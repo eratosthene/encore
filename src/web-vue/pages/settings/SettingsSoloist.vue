@@ -7,6 +7,7 @@ import TextField from "../../components/TextField.vue";
 import SecretRow from "../../components/SecretRow.vue";
 import ToggleSwitch from "../../components/ToggleSwitch.vue";
 import BluetoothSection from "../../components/BluetoothSection.vue";
+import BluetoothReceiverSection from "../../components/BluetoothReceiverSection.vue";
 import { useBluetoothState } from "../../composables/useBluetooth";
 import { bluezSinkMac, type PwSink } from "../../../wire-contract.ts";
 
@@ -67,6 +68,9 @@ const pipewireDeviceId = useId();
       </div>
       <div v-if="!summary.dockerMode" class="span2">
         <BluetoothSection placement="standalone" :output-device="String(c.soloist?.pipewireDevice ?? '')" />
+      </div>
+      <div v-if="!summary.dockerMode" class="span2">
+        <BluetoothReceiverSection />
       </div>
       <SecretRow
         label="Soloist API key" section="soloist" field-key="apiKey" revealable
