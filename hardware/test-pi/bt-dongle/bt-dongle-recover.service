@@ -1,0 +1,11 @@
+[Unit]
+Description=Recover the USB Bluetooth dongle after a failed cold-boot firmware load
+After=bluetooth.service
+Wants=bluetooth.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/bt-dongle-recover.sh
+
+[Install]
+WantedBy=multi-user.target

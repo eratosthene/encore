@@ -28,9 +28,15 @@ the Pi's USB port, next to a Ralink RT5370 Wi-Fi stick that is not used for Blue
 
 To undo: remove the overlay line (or restore the backup) and reboot.
 
+3. `bt-dongle/` installs `bt-dongle-recover.service` (script in `/usr/local/sbin`). On a cold
+   boot the dongle usually fails its first firmware download (`command 0xfc20 tx timeout`,
+   `download fw command failed (-110)`) and BlueZ has no controller. Re-enumerating the USB
+   device fixes it, so the service does that, up to 5 tries, until `bluetoothctl list`
+   shows a controller. It does nothing when the dongle came up fine.
+
 ## Gotchas
 
-- The dongle once got stuck in a reset loop (`RTL: Read reg16 failed (-110)`, "Resetting usb
+- Without the service above, the dongle can get stuck in a reset loop (`RTL: Read reg16 failed (-110)`, "Resetting usb
   device") right after BlueZ first powered it. Re-enumerating just that device fixed it, and
   it stayed stable after:
   `echo 1-1.4 | sudo tee /sys/bus/usb/drivers/usb/unbind` then `.../bind`. The `1-1.4` is
