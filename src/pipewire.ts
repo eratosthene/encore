@@ -239,6 +239,65 @@ export function parseMonitorTargets(pwLinkOutput: string): string[] {
   return [...targets];
 }
 
+// Every output port in `pw-link -o -l` mapped to the node names it is linked to (an unlinked
+// port maps to an empty set). Output blocks are headed by an output port; each `|-> node:port`
+// line beneath it is one link.
+export function parseLinks(pwLinkOutput: string): Map<string, Set<string>> {
+  const links = new Map<string, Set<string>>();
+  let header: string | null = null;
+  for (const line of pwLinkOutput.split("\n")) {
+    if (!/^\s/.test(line) && !line.includes("->")) {
+      const port = line.replace(/^\s*\d+\s+/, "").trim();
+      header = port || null;
+      if (header && !links.has(header)) links.set(header, new Set());
+      continue;
+    }
+    const m = line.match(/->\s*(?:\d+\s+)?(\S+):\S+/);
+    if (m && header) links.get(header)!.add(m[1]);
+  }
+  return links;
+}
+
+// A phone's audio stream, as the bluez5 plugin names it (bluez_input.<MAC>.<n>), ports output_FL/FR.
+export const BLUETOOTH_INPUT_PREFIX = "bluez_input.";
+const BLUETOOTH_INPUT_PORTS = ["output_FL", "output_FR"] as const;
+
+export function bluetoothInputNodes(links: Map<string, Set<string>>): string[] {
+  const nodes = new Set<string>();
+  for (const port of links.keys()) {
+    const node = port.slice(0, port.lastIndexOf(":"));
+    if (node.startsWith(BLUETOOTH_INPUT_PREFIX)) nodes.add(node);
+  }
+  return [...nodes];
+}
+
+// Send each phone stream into soloist-sink and nowhere else, so a phone takes exactly the path
+// Spotify does (every enabled Audio Output, delays and trims included). WirePlumber otherwise
+// links a new stream to the default sink, which would play it a second time. Idempotent; returns
+// the nodes it changed.
+export async function routeBluetoothInputs(run: Runner = defaultRun): Promise<string[]> {
+  const links = parseLinks(await run("pw-link", ["-o", "-l"]));
+  const changed: string[] = [];
+  for (const node of bluetoothInputNodes(links)) {
+    let touched = false;
+    for (let i = 0; i < BLUETOOTH_INPUT_PORTS.length; i++) {
+      const port = `${node}:${BLUETOOTH_INPUT_PORTS[i]}`;
+      const targets = links.get(port) ?? new Set<string>();
+      for (const target of targets) {
+        if (target === SINK_NODE) continue;
+        await run("pw-link", ["-d", port, `${target}:${PLAYBACK_PORTS[i]}`]).catch(() => "");
+        touched = true;
+      }
+      if (!targets.has(SINK_NODE)) {
+        await run("pw-link", [port, `${SINK_NODE}:${PLAYBACK_PORTS[i]}`]).catch(() => "");
+        touched = true;
+      }
+    }
+    if (touched) changed.push(node);
+  }
+  return changed;
+}
+
 export type Spawner = (cmd: string, args: string[]) => ChildProcess;
 
 const defaultSpawn: Spawner = (cmd, args) =>
@@ -346,9 +405,16 @@ export async function outputsNeedRelink(cfg: Config, run: Runner = defaultRun): 
   const tokens = buildDelayTokens(delays);
   const [inputs, links] = await Promise.all([run("pw-link", ["-i"]), run("pw-link", ["-o", "-l"])]);
   const linked = new Set(parseMonitorTargets(links));
+  const outputLinks = parseLinks(links);
   return desiredTargets(cfg).some((node) => {
-    const target = delays[node] ? `input.${DELAY_PREFIX}${tokens.get(node)}` : node;
-    return inputs.includes(`${node}:${inputPorts(node)[0]}`) && !linked.has(target);
+    if (!inputs.includes(`${node}:${inputPorts(node)[0]}`)) return false;
+    if (!delays[node]) return !linked.has(node);
+    const inNode = `${DELAY_PREFIX}${tokens.get(node)}`;
+    if (!linked.has(`input.${inNode}`)) return true;
+    // The filter's playback side must also reach the hardware sink: it is a separate link that a
+    // PipeWire or WirePlumber restart can drop while the first leg survives, leaving it silent.
+    const out = outputLinks.get(`output.${inNode}:${DELAY_OUTPUT_PORTS[0]}`);
+    return out !== undefined && !out.has(node);
   });
 }
 

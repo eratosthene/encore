@@ -17,6 +17,7 @@ import { IcecastOutput, nowPlayingTitle } from "./icecast.js";
 import { handleWebRequest } from "./web.js";
 import { reconcileOutputs, startSinkPolling } from "./pipewire.js";
 import { startBluetoothReconnector } from "./bluetooth-reconnect.js";
+import { startBluetoothReceiver } from "./bluetooth-receiver.js";
 import { isDockerMode } from "./runtime.js";
 import { SoloistHub, type UpstreamFrame } from "./hub.js";
 import { makeLog } from "./log.js";
@@ -351,6 +352,8 @@ export function makeServer(cfg: Config, configPath: string, control?: SoloistCon
     icecast.apply();
   }
   const bluetooth = startBluetoothReconnector(cfg);
+  // Phone -> Pi audio (ADR-0038). Off until switched on from the web UI or the touchscreen.
+  const receiver = startBluetoothReceiver(hub, { deviceName: () => cfg.soloist.deviceName });
 
   return new Promise((resolve, reject) => {
     server.once("error", (err) => reject(bindError(err, port)));
@@ -368,6 +371,7 @@ export function makeServer(cfg: Config, configPath: string, control?: SoloistCon
           externalSnapcast.stop();
           icecast.stop();
           bluetooth.stop();
+          receiver.stop();
           await appControl.stop();
           wss.close();
           await new Promise<void>((res) => server.close(() => res()));

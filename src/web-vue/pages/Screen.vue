@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import {
   PhSun, PhMoon, PhMicrophoneStage, PhSlidersHorizontal, PhPlay, PhPause, PhSkipBack, PhSkipForward,
   PhShuffle, PhRepeat, PhRepeatOnce, PhSpeakerSimpleHigh, PhSpeakerSimpleX, PhMusicNotesSimple,
+  PhBluetooth, PhBluetoothConnected,
 } from "@phosphor-icons/vue";
 import { usePlayback } from "../composables/usePlayback";
 import { fmtTime } from "../lib/wire";
@@ -14,7 +15,7 @@ import ScreenSheet from "../components/screen/ScreenSheet.vue";
 
 // The local touchscreen "Now Playing" page (800x480, kiosk). Served only to the Pi itself;
 // see docs/adr/0037-screen-tier-and-host-helper.md. Kept light on purpose: a Pi 3 has 1 GB.
-const { state, positionMs, start, sendCommand } = usePlayback();
+const { state, positionMs, btPositionMs, btShown, start, sendCommand } = usePlayback();
 start();
 
 const settings = ref<ScreenSettings>(initialSettings());
@@ -32,20 +33,39 @@ function notice(text: string) {
 }
 
 // ---------- playback ----------
+// Two sources can play here: Spotify (Soloist) and a phone over the Bluetooth receiver (ADR-0038).
+// The phone is shown while it plays, and while it is paused if it was the last thing to play.
+const bt = computed(() => state.bt);
+const fromPhone = computed(() => btShown());
 // When another device is the active Spotify Connect device Soloist still reports that device's
 // playback, so show "nothing playing" instead of a stranger's track (auth_state.is_active).
-const idle = computed(() => state.active === false);
-const track = computed(() => (idle.value ? null : state.track));
+const idle = computed(() => !fromPhone.value && state.active === false);
+const track = computed(() => {
+  if (fromPhone.value && bt.value?.track) return { uri: "", art: "", ...bt.value.track };
+  return idle.value ? null : state.track;
+});
 const connected = computed(() => state.connected);
-const ready = computed(() => state.connected && !idle.value);
-const playing = computed(() => !idle.value && state.playing);
+// Spotify's own controls (seek, shuffle, repeat, volume) mean nothing for a phone's stream.
+const spotifyReady = computed(() => state.connected && !idle.value && !fromPhone.value);
+const ready = computed(() => (fromPhone.value ? state.connected && !!bt.value?.canControl : state.connected && !idle.value));
+const playing = computed(() => (fromPhone.value ? !!bt.value?.playing : !idle.value && state.playing));
+const position = computed(() => (fromPhone.value ? btPositionMs.value : positionMs.value));
 const duration = computed(() => track.value?.durationMs ?? 0);
 const trackKey = computed(() => (track.value ? track.value.uri || `${track.value.artist}|${track.value.title}` : ""));
 const artStyle = computed(() => (track.value?.art ? { backgroundImage: `url("${encodeURI(track.value.art)}")` } : {}));
 
+const receiverOn = computed(() => !!bt.value?.enabled);
+const emptyHint = computed(() => {
+  const b = bt.value;
+  if (b?.enabled && !fromPhone.value) {
+    return b.device ? `${b.device} is connected. Press play on your phone` : `Connect your phone to “${b.name || "this device"}” over Bluetooth`;
+  }
+  return idle.value ? "Choose this device in Spotify to play here" : "Start something from Spotify";
+});
+
 const dragging = ref(false);
 const dragMs = ref(0);
-const shownMs = computed(() => Math.min(duration.value, Math.max(0, dragging.value ? dragMs.value : positionMs.value)));
+const shownMs = computed(() => Math.min(duration.value, Math.max(0, dragging.value ? dragMs.value : position.value)));
 function onSeekInput(e: Event) {
   dragging.value = true;
   dragMs.value = Number((e.target as HTMLInputElement).value);
@@ -58,8 +78,36 @@ const volume = computed(() => Math.round(state.volume ?? 0));
 function onVolume(e: Event) {
   sendCommand("set_volume", { volume: Number((e.target as HTMLInputElement).value) });
 }
+// Transport goes to the phone's player or to Soloist, whichever is showing.
+function phoneControl(action: "play" | "pause" | "next" | "previous") {
+  screenApi.receiverControl(action).catch((e: Error) => notice(e.message));
+}
 function togglePlay() {
-  sendCommand(playing.value ? "pause" : "play");
+  if (fromPhone.value) phoneControl(playing.value ? "pause" : "play");
+  else sendCommand(playing.value ? "pause" : "play");
+}
+function skipPrev() {
+  if (fromPhone.value) phoneControl("previous");
+  else sendCommand("skip_prev");
+}
+function skipNext() {
+  if (fromPhone.value) phoneControl("next");
+  else sendCommand("skip_next");
+}
+
+const receiverBusy = ref(false);
+async function toggleReceiver() {
+  if (receiverBusy.value) return;
+  receiverBusy.value = true;
+  touch();
+  try {
+    await screenApi.setReceiver(!receiverOn.value);
+    notice(receiverOn.value ? "Bluetooth receiver on" : "Bluetooth receiver off");
+  } catch (e) {
+    notice((e as Error).message);
+  } finally {
+    receiverBusy.value = false;
+  }
 }
 function cycleRepeat() {
   const next = state.repeat === "off" ? "context" : state.repeat === "context" ? "track" : "off";
@@ -160,7 +208,7 @@ function toggleLyrics() {
   lyricsOpen.value = true;
 }
 const lyricIdx = computed(() =>
-  lyrics.value.length ? currentIndex(lyrics.value, Math.max(0, positionMs.value + timingOffsetMs) / 1000) : -1);
+  lyrics.value.length ? currentIndex(lyrics.value, Math.max(0, position.value + timingOffsetMs) / 1000) : -1);
 const lyricLines = computed(() => {
   const i = lyricIdx.value;
   return [-1, 0, 1, 2].map((d) => {
@@ -220,6 +268,10 @@ onBeforeUnmount(() => {
     <header class="top">
       <span v-if="!connected" class="pill" role="status">Reconnecting…</span>
       <span class="grow"></span>
+      <button v-if="bt?.available" type="button" class="ib" :class="{ on: receiverOn }" :aria-pressed="receiverOn" :disabled="receiverBusy"
+        :aria-label="receiverOn ? 'Turn Bluetooth receiver off' : 'Turn Bluetooth receiver on'" @click="toggleReceiver">
+        <PhBluetoothConnected v-if="bt?.device" :size="28" weight="fill" /><PhBluetooth v-else :size="28" weight="fill" />
+      </button>
       <button type="button" class="ib" :aria-label="theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'" @click="toggleTheme">
         <PhSun v-if="theme === 'dark'" :size="28" weight="fill" /><PhMoon v-else :size="28" weight="fill" />
       </button>
@@ -233,39 +285,41 @@ onBeforeUnmount(() => {
 
     <main v-if="!lyricsOpen" class="face">
       <div class="art" :style="artStyle">
-        <PhMusicNotesSimple v-if="!track?.art" :size="96" weight="fill" class="art-ph" />
+        <PhBluetoothConnected v-if="fromPhone && !track?.art" :size="96" weight="fill" class="art-ph" />
+        <PhMusicNotesSimple v-else-if="!track?.art" :size="96" weight="fill" class="art-ph" />
       </div>
       <div class="col">
         <template v-if="track">
           <Marquee class="title" :text="track.title" />
           <Marquee class="artist" :text="[track.artist, track.album].filter(Boolean).join(' — ')" />
+          <div v-if="fromPhone" class="src"><PhBluetoothConnected :size="18" weight="fill" />{{ bt?.device }}</div>
         </template>
         <template v-else>
           <div class="title">Nothing playing</div>
-          <div class="artist">{{ idle ? "Choose this device in Spotify to play here" : "Start something from Spotify" }}</div>
+          <div class="artist">{{ emptyHint }}</div>
         </template>
 
         <div class="seek">
           <span class="t">{{ fmtTime(shownMs) }}</span>
-          <input type="range" aria-label="Position" min="0" :max="duration || 1" step="1000" :value="shownMs" :disabled="!ready || !duration" @input="onSeekInput" @change="onSeekChange" />
+          <input type="range" aria-label="Position" min="0" :max="duration || 1" step="1000" :value="shownMs" :disabled="!spotifyReady || !duration" @input="onSeekInput" @change="onSeekChange" />
           <span class="t r">{{ fmtTime(duration) }}</span>
         </div>
 
         <div class="transport">
-          <button type="button" class="tb sm" :class="{ on: state.shuffle }" aria-label="Shuffle" :disabled="!ready" @click="sendCommand('set_shuffle', { enabled: !state.shuffle })"><PhShuffle :size="28" weight="bold" /></button>
-          <button type="button" class="tb" aria-label="Previous track" :disabled="!ready" @click="sendCommand('skip_prev')"><PhSkipBack :size="36" weight="fill" /></button>
+          <button type="button" class="tb sm" :class="{ on: state.shuffle }" aria-label="Shuffle" :disabled="!spotifyReady" @click="sendCommand('set_shuffle', { enabled: !state.shuffle })"><PhShuffle :size="28" weight="bold" /></button>
+          <button type="button" class="tb" aria-label="Previous track" :disabled="!ready" @click="skipPrev"><PhSkipBack :size="36" weight="fill" /></button>
           <button type="button" class="tb play" :aria-label="playing ? 'Pause' : 'Play'" :disabled="!ready" @click="togglePlay">
             <PhPause v-if="playing" :size="44" weight="fill" /><PhPlay v-else :size="44" weight="fill" />
           </button>
-          <button type="button" class="tb" aria-label="Next track" :disabled="!ready" @click="sendCommand('skip_next')"><PhSkipForward :size="36" weight="fill" /></button>
-          <button type="button" class="tb sm" :class="{ on: state.repeat !== 'off' }" :aria-label="`Repeat: ${state.repeat}`" :disabled="!ready" @click="cycleRepeat">
+          <button type="button" class="tb" aria-label="Next track" :disabled="!ready" @click="skipNext"><PhSkipForward :size="36" weight="fill" /></button>
+          <button type="button" class="tb sm" :class="{ on: state.repeat !== 'off' }" :aria-label="`Repeat: ${state.repeat}`" :disabled="!spotifyReady" @click="cycleRepeat">
             <PhRepeatOnce v-if="state.repeat === 'track'" :size="28" weight="bold" /><PhRepeat v-else :size="28" weight="bold" />
           </button>
         </div>
 
         <div class="vol">
           <PhSpeakerSimpleX v-if="volume === 0" :size="26" weight="fill" /><PhSpeakerSimpleHigh v-else :size="26" weight="fill" />
-          <input type="range" aria-label="Volume" min="0" max="100" step="1" :value="volume" :disabled="!ready" @change="onVolume" />
+          <input type="range" aria-label="Volume" min="0" max="100" step="1" :value="volume" :disabled="!spotifyReady" @change="onVolume" />
           <span class="t r">{{ volume }}</span>
         </div>
       </div>
@@ -279,11 +333,11 @@ onBeforeUnmount(() => {
       <div class="mini">
         <div class="mini-meta" v-if="track"><b>{{ track.title }}</b> <span>{{ track.artist }}</span></div>
         <div class="mini-btns">
-          <button type="button" class="tb" aria-label="Previous track" :disabled="!ready" @click="sendCommand('skip_prev')"><PhSkipBack :size="32" weight="fill" /></button>
+          <button type="button" class="tb" aria-label="Previous track" :disabled="!ready" @click="skipPrev"><PhSkipBack :size="32" weight="fill" /></button>
           <button type="button" class="tb play sm2" :aria-label="playing ? 'Pause' : 'Play'" :disabled="!ready" @click="togglePlay">
             <PhPause v-if="playing" :size="36" weight="fill" /><PhPlay v-else :size="36" weight="fill" />
           </button>
-          <button type="button" class="tb" aria-label="Next track" :disabled="!ready" @click="sendCommand('skip_next')"><PhSkipForward :size="32" weight="fill" /></button>
+          <button type="button" class="tb" aria-label="Next track" :disabled="!ready" @click="skipNext"><PhSkipForward :size="32" weight="fill" /></button>
         </div>
         <div class="bar" aria-hidden="true"><i :style="{ width: duration ? `${Math.min(100, (shownMs / duration) * 100)}%` : '0%' }"></i></div>
       </div>
@@ -327,6 +381,7 @@ body { color: var(--txt); font-family: var(--sans); -webkit-user-select: none; u
 .col { flex: 1; min-width: 0; display: flex; flex-direction: column; justify-content: center; gap: 4px; }
 .title { font: 700 32px/1.15 var(--disp); }
 .artist { font: 500 19px/1.3 var(--sans); color: var(--dim); margin-bottom: 8px; }
+.src { display: flex; align-items: center; gap: 8px; margin: -2px 0 8px; font: 600 15px var(--sans); color: var(--link); }
 .seek, .vol { display: grid; align-items: center; gap: 12px; }
 .seek { grid-template-columns: 54px 1fr 54px; }
 .vol { grid-template-columns: 30px 1fr 34px; color: var(--dim); }

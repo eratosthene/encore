@@ -99,7 +99,7 @@ burst-on-connect backlog) plus the browser's own buffering, and the guest can nu
 _Avoid_: output (that is server-side).
 
 **Bluetooth Device**:
-A Bluetooth speaker (audio output only — no headsets, no phones as a source) known to the
+A Bluetooth speaker (audio output only — no headsets; a phone is the Bluetooth Receiver's job) known to the
 host's Bluetooth stack. The host owns the adapter and remembers every pairing; Encore only
 asks it to discover, pair, trust, connect and forget. While connected, its sink can be chosen
 like any other output — an Audio Output in Docker, the output device in standalone. A selected
@@ -107,6 +107,15 @@ device that drops out is shown as disconnected and reconnected in the background
 as an error. All Bluetooth UI appears only when the host has a working Bluetooth adapter.
 _Avoid_: Audio Output (that is the selected sink, which exists only while connected), pairing
 on its own (that is the Spotify Login).
+
+**Bluetooth Receiver**:
+The Pi playing a phone's audio (ADR-0038): the adapter acts as an A2DP sink and the phone is the
+source. Off at every boot; switched on from the web UI or the touchscreen, and only then
+discoverable and pairable. A phone's stream is routed into `soloist-sink` like Soloist's audio, so
+it reaches every Audio Output, and it pauses Spotify when it starts. Its track and play state come
+from the phone's AVRCP player and reach clients as the `bluetooth_receiver` frame.
+_Avoid_: Bluetooth Device (a speaker Encore sends to), Bluetooth Pairing (the speaker flow; a phone
+pairs with the receiver, not through Encore's pairing prompts).
 
 **Bluetooth Pairing**:
 Bonding a Bluetooth Device to the host so it can be connected and trusted, started by the

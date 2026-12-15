@@ -112,6 +112,33 @@ export interface ScanDevice extends BluetoothDevice { paired: boolean }
 // GET /api/bluetooth/scan
 export interface ScanState { scanning: boolean; endsAt: number | null; devices: ScanDevice[] }
 
+// The Bluetooth receiver (ADR-0038): the Pi accepts audio from a phone. The Proxy pushes this as a
+// proxy-originated frame on the main WebSocket (type "bluetooth_receiver"), replayed to every new
+// client like Soloist's own state, so the touchscreen and the web UI follow it live.
+export const BLUETOOTH_RECEIVER_FRAME = "bluetooth_receiver";
+export type ReceiverAction = "play" | "pause" | "next" | "previous";
+export const RECEIVER_ACTIONS: readonly ReceiverAction[] = ["play", "pause", "next", "previous"];
+
+export interface ReceiverTrack { title: string; artist: string; album: string; durationMs: number }
+
+export interface ReceiverPhone { address: string; name: string; connected: boolean; streaming: boolean }
+
+export interface BluetoothReceiverFrame {
+  type: typeof BLUETOOTH_RECEIVER_FRAME;
+  available: boolean;       // BlueZ and an adapter are present
+  enabled: boolean;         // the receiver is on: discoverable, pairable, accepting phones
+  name: string;             // what the phone sees (the adapter's alias)
+  error: string | null;     // why enabling failed (e.g. blocked by rfkill), cleared on the next success
+  phones: ReceiverPhone[];  // paired phones (devices that send audio)
+  streaming: boolean;       // a phone is sending audio right now
+  device: string | null;    // name of the streaming phone
+  playing: boolean;         // the phone's player says "playing"
+  track: ReceiverTrack | null;
+  positionMs: number | null;
+  timestampMs: number;      // host epoch ms when positionMs was read, to interpolate from
+  canControl: boolean;      // the phone exposes an AVRCP player we can drive
+}
+
 export type AirplayLatency = "low-latency" | "balanced" | "robust";
 
 // One AirPlay 2 speaker: discovered on the network and/or in airpipe's active list (ADR-0036).

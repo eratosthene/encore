@@ -26,6 +26,11 @@ export interface UpstreamFrame {
 
 export type { ClientMeta };
 
+// Encore's own pages authenticate by session cookie or screen token; integrations use bearer tokens.
+function isUiClient(meta: ClientMeta): boolean {
+  return meta.auth === "session-cookie" || meta.auth === "screen-token";
+}
+
 export type FrameObserver = (frame: UpstreamFrame) => void;
 
 export function decodeFrame(data: RawData, isBinary: boolean): UpstreamFrame | null {
@@ -54,6 +59,7 @@ export class SoloistHub {
   private urlFn: () => string;
   private clients = new Map<WebSocket, ClientMeta>();
   private latestState = new Map<string, UpstreamFrame>();
+  private uiFrames = new Map<string, UpstreamFrame>();
   private observers = new Set<FrameObserver>();
   private connectFn: (() => void) | null = null;
   private conn: WebSocket | null = null;
@@ -93,6 +99,19 @@ export class SoloistHub {
     if (conn && conn.readyState === WebSocket.OPEN) conn.send(data, { binary: isBinary });
   }
 
+  // A proxy-originated state frame for Encore's own UIs (the web SPA and the touchscreen
+  // page): replayed to a new UI client on connect, like the upstream state in latestState, and
+  // broadcast to the connected ones. Downstream Clients on token auth never receive it: they
+  // are third-party consumers of the genuine Soloist stream, which stays verbatim.
+  // Replaces the previous frame of the same type.
+  setProxyFrame(frame: { type: string } & Record<string, unknown>): void {
+    const raw = JSON.stringify(frame);
+    this.uiFrames.set(frame.type, { type: frame.type, message: frame, raw });
+    for (const [client, meta] of this.clients) {
+      if (isUiClient(meta) && client.readyState === WebSocket.OPEN) client.send(raw);
+    }
+  }
+
   // Push a proxy-originated message (not from upstream) to every connected client —
   // e.g. live overlay-config updates so open overlays restyle on save.
   broadcastMessage(obj: Record<string, unknown>): void {
@@ -106,6 +125,11 @@ export class SoloistHub {
     this.clients.set(client, meta);
     for (const frame of this.latestState.values()) {
       if (client.readyState === WebSocket.OPEN) client.send(frame.raw);
+    }
+    if (isUiClient(meta)) {
+      for (const frame of this.uiFrames.values()) {
+        if (client.readyState === WebSocket.OPEN) client.send(frame.raw);
+      }
     }
   }
 

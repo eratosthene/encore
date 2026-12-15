@@ -1,3 +1,5 @@
+import type { ReceiverAction } from "../../wire-contract";
+
 // The local touchscreen's API client. Every call carries the per-boot token the server embedded
 // in /screen; without it (the page opened in an ordinary browser) calls are inert.
 export interface ScreenSettings {
@@ -50,4 +52,6 @@ export const screenApi = {
   setBacklight: (percent: number) => call<{ ok: true; percent: number }>("PUT", "/api/screen/brightness", { percent }),
   setTrim: (node: string, db: number) => call<{ outputs: OutputTrim[] }>("PUT", "/api/screen/trim", { node, db }),
   power: (action: "poweroff" | "reboot") => call<{ ok: true }>("POST", "/api/screen/power", { action }),
+  setReceiver: (enabled: boolean) => call<{ ok: true }>("PUT", "/api/screen/receiver", { enabled }),
+  receiverControl: (action: ReceiverAction) => call<{ ok: true }>("POST", "/api/screen/receiver/control", { action }),
 };
