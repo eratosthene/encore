@@ -57,5 +57,11 @@ whether or not Spotify is playing. The Audio page (Docker) and Settings (standal
   from inside the container.
 - Standalone mode needs no routing: the host's PipeWire sends the phone's stream to its default
   sink, which is where Soloist plays.
-- Not done: pausing the phone when Spotify starts; mapping the phone's volume; artwork; the
-  existing web UI MiniPlayer (it still shows Spotify only).
+- Known limit: one phone cannot be both the Bluetooth source and the Spotify Connect controller.
+  AVRCP `Pause` goes to whichever media session is active on the phone, not to a chosen app. When
+  you press play in the phone's Spotify app, that app becomes the active session, so our pause
+  for "Spotify started" lands on Spotify itself, which pauses its own Connect playback (and again
+  on every press of play). The receiver cannot tell the apps apart, so this is documented, not
+  worked around: stop the phone's own playback first, or control Spotify from a second device.
+- Not done: mapping the phone's volume; artwork; the existing web UI MiniPlayer (it still shows
+  Spotify only).

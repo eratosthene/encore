@@ -86,6 +86,11 @@ unblock it on the host (`rfkill unblock bluetooth`).
 
 The phone controls its own volume, and Bluetooth sends no album art.
 
+One phone can't do both jobs. If the phone that is streaming over Bluetooth is also the one you
+use to control Spotify, pressing play in its Spotify app pauses Spotify again, because Encore's
+"pause the phone" request reaches the app you just started. Stop the phone's own playback first, or
+control Spotify from another device.
+
 ## AirPlay 2 speakers and TVs
 
 Encore can play to AirPlay 2 receivers, including many Roku TVs and players, using
