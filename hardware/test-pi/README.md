@@ -9,6 +9,7 @@ rebuilt or undone.
 ```
 piswitch/   Pi Switch soft-shutdown service (script, systemd unit, installer)
 tuning/     apply.sh / revert.sh for every change made to stock Raspberry Pi OS
+bluetooth-receiver.md  USB Bluetooth dongle for the phone-to-Pi receiver, onboard Bluetooth disabled
 touchscreen-kiosk.md   the Chromium kiosk for Encore's /screen page, its helper and udev rule
 screen-plan.md         the build plan for that page
 ```
