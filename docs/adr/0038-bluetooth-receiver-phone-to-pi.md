@@ -22,9 +22,12 @@ and un-trusted. BlueZ skips the agent for trusted devices, so un-trusting is wha
 phone from reconnecting by itself while the receiver is off. The agent is separate from the pairing
 agent of ADR-0033, which only exists during a speaker pairing and prompts a Web Session.
 
-**Bluetooth takes over from Spotify.** When a phone's transport goes `active`, the Proxy sends
-Soloist `pause` once (the Hub's injected-frame path, ADR-0006). The reverse is not done: starting
-Spotify while a phone is playing does not pause the phone.
+**The last source to start wins.** When a phone's transport goes `active`, the Proxy sends
+Soloist `pause` once (the Hub's injected-frame path, ADR-0006). The reverse also holds: when
+Spotify goes from not playing to playing while a phone is playing, the receiver pauses the phone
+over AVRCP, so only one stream is ever audible. Only a change from a known non-playing status
+counts (a status replayed on connect never pauses a phone), and Spotify frames are ignored for 5 s
+after our own takeover pause so a stale one cannot pause the phone that just took over.
 
 **Now playing comes from the phone's AVRCP player.** BlueZ exposes `org.bluez.MediaPlayer1`
 (status, title, artist, album, duration, position). The Proxy polls BlueZ once a second while the

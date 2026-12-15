@@ -2762,7 +2762,9 @@ const noTimer = { setTimer: () => 0, clearTimer: () => {} };
 const fakeHub = () => {
   const frames: BluetoothReceiverFrame[] = [];
   const injected: Record<string, unknown>[] = [];
-  return { frames, injected, setProxyFrame: (f: never) => { frames.push(f); }, inject: (m: Record<string, unknown>) => { injected.push(m); } };
+  const observers: ((f: { type: string; message: Record<string, unknown> }) => void)[] = [];
+  const upstream = (status: string, type = "playback_changed") => { for (const o of observers) o({ type, message: { type, status } }); };
+  return { frames, injected, upstream, observe: (fn: (typeof observers)[number]) => { observers.push(fn); }, setProxyFrame: (f: never) => { frames.push(f); }, inject: (m: Record<string, unknown>) => { injected.push(m); } };
 };
 
 await test("receiver: switching on makes the adapter named, discoverable and pairable, with an agent", async () => {
@@ -2793,6 +2795,50 @@ await test("receiver: sync re-reads BlueZ while off, so a forgotten phone leaves
     await rx.sync();
     assert.equal(hub.frames.at(-1)!.enabled, false);
     assert.deepEqual(hub.frames.at(-1)!.phones, [], "the phone is gone from the published frame");
+  } finally { rx.stop(); }
+});
+
+await test("receiver: Spotify starting while a phone plays pauses the phone (last starter wins)", async () => {
+  const objects = phoneObjects({ connected: true, streaming: true, status: "playing" });
+  const { bus, calls } = fakeBluez(objects);
+  const hub = fakeHub();
+  let t = 100_000;
+  const rx = startBluetoothReceiver(hub, { connect: () => bus, deviceName: () => "pispot", route: async () => {}, now: () => t, ...noTimer });
+  const phonePauses = () => calls.filter((c) => c.includes("MediaPlayer1.Pause")).length;
+  const settle = () => new Promise((r) => setTimeout(r, 20));
+  try {
+    await rx.setEnabled(true);
+    await rx.tick(); // the phone is streaming: Spotify is paused (takeover) and the grace window starts
+    assert.equal(hub.injected.length, 1);
+    hub.upstream("playing"); // a status already in flight, first seen: no known previous state
+    hub.upstream("paused");
+    hub.upstream("playing"); // inside the grace window after our own takeover
+    await settle();
+    assert.equal(phonePauses(), 0, "nothing pauses the phone right after it took over");
+    hub.upstream("paused");
+    t += 6000;
+    hub.upstream("playing"); // Spotify really starts later
+    await settle();
+    assert.equal(phonePauses(), 1, "the phone is paused when Spotify starts");
+    hub.upstream("playing");
+    await settle();
+    assert.equal(phonePauses(), 1, "Spotify staying playing does not pause it again");
+  } finally { rx.stop(); }
+});
+
+await test("receiver: Spotify starting does not touch a phone that is not playing, or a receiver that is off", async () => {
+  const objects = phoneObjects({ connected: true });
+  const { bus, calls } = fakeBluez(objects);
+  const hub = fakeHub();
+  const rx = startBluetoothReceiver(hub, { connect: () => bus, deviceName: () => "pispot", route: async () => {}, ...noTimer });
+  const phonePauses = () => calls.filter((c) => c.includes("MediaPlayer1.Pause")).length;
+  const settle = () => new Promise((r) => setTimeout(r, 20));
+  try {
+    hub.upstream("paused"); hub.upstream("playing"); await settle();
+    assert.equal(phonePauses(), 0, "receiver off");
+    await rx.setEnabled(true);
+    hub.upstream("paused"); hub.upstream("playing"); await settle();
+    assert.equal(phonePauses(), 0, "phone connected but idle");
   } finally { rx.stop(); }
 });
 

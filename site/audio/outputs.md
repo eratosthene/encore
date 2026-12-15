@@ -76,7 +76,8 @@ reaches every output you've switched on.
 2. On your phone, pair with the name shown there. It's your Spotify device name with `-bt` on the
    end, for example `pispot-bt`. Nothing asks for a passkey.
 3. Play something. It pauses Spotify, and the track and artist appear on the touchscreen, with
-   previous, play/pause and next controlling the phone.
+   previous, play/pause and next controlling the phone. Only one source plays at a time: starting
+   Spotify again pauses the phone.
 
 While the receiver is on, anyone in range can pair with it, so switch it off when you're done.
 Switching it off disconnects your phone and stops it reconnecting by itself. If the receiver

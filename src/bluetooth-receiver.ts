@@ -46,6 +46,9 @@ const ALLOWED_SERVICES = new Set([
 export const RECEIVER_AGENT_PATH = "/org/encore/bluetooth/receiver_agent";
 export const POLL_MS = 1000;
 const ROUTE_EVERY_MS = 3000;
+// After we pause Spotify for a phone, ignore Spotify "playing" frames for this long: a stale one
+// still in flight must not pause the phone that just took over.
+const TAKEOVER_GRACE_MS = 5000;
 const BLUEZ_TIMEOUT_MS = 3000;
 // Re-publish when the phone's reported position strays this far from where we expected it.
 const POSITION_DRIFT_MS = 1500;
@@ -218,6 +221,8 @@ ReceiverAgent.configureMembers({
 export interface ReceiverHub {
   setProxyFrame(frame: { type: string } & Record<string, unknown>): void;
   inject(message: Record<string, unknown>): void;
+  // Sees every upstream (Spotify) frame; lets the receiver notice Spotify starting to play.
+  observe?(fn: (frame: { type: string; message: Record<string, unknown> }) => void): void;
 }
 
 export interface Receiver {
@@ -275,6 +280,8 @@ export function startBluetoothReceiver(hub: ReceiverHub, opts: ReceiverOptions =
   let snapshot: ReceiverSnapshot = { adapter: null, powered: false, phones: [] };
   let lastFrame: BluetoothReceiverFrame | null = null;
   let wasStreaming = false;
+  let spotifyPlaying: boolean | null = null; // null until the first status frame
+  let lastTakeoverAt = -Infinity;
   let lastRouteAt = 0;
   let timer: unknown;
   let inflight: Promise<void> | null = null;
@@ -329,6 +336,7 @@ export function startBluetoothReceiver(hub: ReceiverHub, opts: ReceiverOptions =
     if (streaming && !wasStreaming) {
       // Bluetooth takes over: pause Spotify so the two never mix.
       log("phone started streaming; pausing Spotify");
+      lastTakeoverAt = now();
       hub.inject({ type: "command", command: "pause" });
     }
     if (streaming && (!wasStreaming || now() - lastRouteAt >= ROUTE_EVERY_MS)) {
@@ -451,6 +459,23 @@ export function startBluetoothReceiver(hub: ReceiverHub, opts: ReceiverOptions =
     }
     void tick();
   };
+
+  // The last source to start wins: when Spotify starts playing while a phone is playing, pause the
+  // phone (the reverse is the takeover in tick). Only a change from a known non-playing state
+  // counts, so a status replayed on connect never pauses a phone.
+  hub.observe?.((frame) => {
+    if (frame.type !== "playback_state" && frame.type !== "playback_changed") return;
+    const status = frame.message.status;
+    if (typeof status !== "string") return;
+    const playing = status === "playing";
+    const started = playing && spotifyPlaying === false;
+    spotifyPlaying = playing;
+    if (!started || !enabled || stopped) return;
+    if (now() - lastTakeoverAt < TAKEOVER_GRACE_MS) return;
+    if (!snapshot.phones.some((p) => p.streaming || p.player?.status === "playing")) return;
+    log("Spotify started playing; pausing the phone");
+    void control("pause").catch((e) => log.warn("pausing the phone failed: %s", (e as Error).message));
+  });
 
   timer = setTimer(() => void tick(), POLL_MS);
   (timer as { unref?: () => void } | undefined)?.unref?.();
