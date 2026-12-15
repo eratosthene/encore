@@ -2781,6 +2781,21 @@ await test("receiver: switching on makes the adapter named, discoverable and pai
   } finally { rx.stop(); }
 });
 
+await test("receiver: sync re-reads BlueZ while off, so a forgotten phone leaves the list", async () => {
+  const objects = phoneObjects({ connected: false });
+  const { bus } = fakeBluez(objects);
+  const hub = fakeHub();
+  const rx = startBluetoothReceiver(hub, { connect: () => bus, deviceName: () => "pispot", route: async () => {}, ...noTimer });
+  try {
+    await rx.sync();
+    assert.deepEqual(hub.frames.at(-1)!.phones.map((p) => p.name), ["Pixel 8a"]);
+    delete objects[PHONE];
+    await rx.sync();
+    assert.equal(hub.frames.at(-1)!.enabled, false);
+    assert.deepEqual(hub.frames.at(-1)!.phones, [], "the phone is gone from the published frame");
+  } finally { rx.stop(); }
+});
+
 await test("receiver: a phone starting to stream pauses Spotify once and has its audio routed", async () => {
   const objects = phoneObjects({ connected: true });
   const { bus } = fakeBluez(objects);

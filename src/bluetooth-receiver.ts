@@ -225,6 +225,8 @@ export interface Receiver {
   setEnabled(on: boolean): Promise<BluetoothReceiverFrame>;
   control(action: ReceiverAction): Promise<void>;
   tick(): Promise<void>;
+  // Re-read BlueZ and publish, for changes made while the receiver is off (it only polls when on).
+  sync(): Promise<void>;
   stop(): void;
 }
 
@@ -463,6 +465,11 @@ export function startBluetoothReceiver(hub: ReceiverHub, opts: ReceiverOptions =
     setEnabled,
     control,
     tick,
+    sync: async () => {
+      if (stopped) return;
+      try { await refresh(); } catch { available = false; }
+      publish();
+    },
     stop: () => {
       stopped = true;
       clearTimer(timer);

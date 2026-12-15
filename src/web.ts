@@ -307,7 +307,12 @@ const BLUETOOTH_ACTIONS: Record<string, BluetoothAction> = {
   "/api/bluetooth/pair": (address, fingerprint) => pairBluetooth(address, systemBus, fingerprint),
   "/api/bluetooth/connect": (address) => connectBluetooth(address),
   "/api/bluetooth/disconnect": (address) => disconnectBluetooth(address),
-  "/api/bluetooth/forget": (address) => forgetBluetooth(address),
+  "/api/bluetooth/forget": async (address) => {
+    await forgetBluetooth(address);
+    // The receiver only polls BlueZ while on; refresh its phone list so a forgotten phone
+    // disappears from the UI at once.
+    await getReceiver()?.sync().catch(() => {});
+  },
 };
 
 const BLUETOOTH_STATUS: Record<BluetoothErrorKind, number> = {
