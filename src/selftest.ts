@@ -2650,17 +2650,27 @@ await test("pipewire: outputsNeedRelink notices a delay filter whose output leg 
   assert.equal(await outputsNeedRelink(delayed, run(firstLeg)), false, "filter not up yet (no output ports) is left to reconcile");
 });
 
-await test("hub: setProxyFrame broadcasts and is replayed to a client that connects later", () => {
+await test("hub: setProxyFrame reaches UI clients (live and on connect), never token-authed Downstream Clients", () => {
   const hub = new SoloistHub("ws://127.0.0.1:1");
   const mk = () => ({ readyState: 1, sent: [] as string[], send(d: string) { this.sent.push(d); } });
   const early = mk();
-  hub.register(early as never, { tier: "full" } as never);
+  const tokenEarly = mk();
+  hub.register(early as never, { tier: "control", auth: "session-cookie" } as never);
+  hub.register(tokenEarly as never, { tier: "control", auth: "auth-token" } as never);
   hub.setProxyFrame({ type: "bluetooth_receiver", enabled: true });
-  assert.equal(JSON.parse(early.sent.at(-1)!).enabled, true, "connected clients get it live");
+  assert.equal(JSON.parse(early.sent.at(-1)!).enabled, true, "connected UI clients get it live");
   hub.setProxyFrame({ type: "bluetooth_receiver", enabled: false });
   const late = mk();
-  hub.register(late as never, { tier: "full" } as never);
-  assert.deepEqual(late.sent.map((s) => JSON.parse(s).enabled), [false], "a later client gets only the latest frame");
+  const screen = mk();
+  const tokenLate = mk();
+  const readonlyLate = mk();
+  hub.register(late as never, { tier: "control", auth: "session-cookie" } as never);
+  hub.register(screen as never, { tier: "control", auth: "screen-token" } as never);
+  hub.register(tokenLate as never, { tier: "control", auth: "auth-token" } as never);
+  hub.register(readonlyLate as never, { tier: "readonly", auth: "readonly-token" } as never);
+  assert.deepEqual(late.sent.map((x) => JSON.parse(x).enabled), [false], "a later session client gets only the latest frame");
+  assert.deepEqual(screen.sent.map((x) => JSON.parse(x).enabled), [false], "and so does the screen page");
+  assert.deepEqual([tokenEarly.sent, tokenLate.sent, readonlyLate.sent], [[], [], []], "token clients keep a verbatim Soloist stream");
 });
 
 const rv = (signature: string, value: unknown) => new dbus.Variant(signature, value);
