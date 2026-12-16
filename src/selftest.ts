@@ -82,7 +82,7 @@ import {
 import { startBluetoothReceiver, RECEIVER_AGENT_PATH, parseReceiver, buildFrame, frameChanged, serviceAllowed, receiverName } from "./bluetooth-receiver.js";
 import type { BluetoothReceiverFrame } from "./wire-contract.js";
 import { startBluetoothReconnector, bluetoothView, selectedBluetoothMacs, IDLE_CHECK_MS, RECONNECT_BASE_MS, RECONNECT_MAX_MS } from "./bluetooth-reconnect.js";
-import dbus from "dbus-next";
+import { Variant, defineInterface, sessionBus, variantValue, type Message, type MessageBus } from "dbus-native";
 import { spawn } from "node:child_process";
 
 // Overlay engine lives in src/web/ (browser ESM, copied to dist/web/). Computed
@@ -2673,9 +2673,10 @@ await test("hub: setProxyFrame reaches UI clients (live and on connect), never t
   assert.deepEqual([tokenEarly.sent, tokenLate.sent, readonlyLate.sent], [[], [], []], "token clients keep a verbatim Soloist stream");
 });
 
-const rv = (signature: string, value: unknown) => new dbus.Variant(signature, value);
+// GetManagedObjects replies arrive as plain values in dbus-native, so the fixtures carry no signatures.
+const rv = (_signature: string, value: unknown) => value;
 const PHONE = "/org/bluez/hci0/dev_08_8B_C8_66_A1_C1";
-const phoneObjects = (o: { connected?: boolean; trusted?: boolean; streaming?: boolean; status?: string } = {}): Record<string, Record<string, Record<string, dbus.Variant>>> => ({
+const phoneObjects = (o: { connected?: boolean; trusted?: boolean; streaming?: boolean; status?: string } = {}): Record<string, Record<string, Record<string, unknown>>> => ({
   "/org/bluez/hci0": { "org.bluez.Adapter1": { Address: rv("s", "00:11:22:33:44:55"), Powered: rv("b", true) } },
   [PHONE]: {
     "org.bluez.Device1": {
@@ -2741,22 +2742,24 @@ await test("receiver: the agent approves only what a phone needs; the name is '<
   assert.equal(receiverName(""), "", "no device name: keep the host's own");
 });
 
-function fakeBluez(objects: Record<string, Record<string, Record<string, dbus.Variant>>>, failOn?: (call: string) => Error | null) {
+function fakeBluez(objects: Record<string, Record<string, Record<string, unknown>>>, failOn?: (call: string) => Error | null) {
   const calls: string[] = [];
-  const show = (_k: string, v: unknown) => (v instanceof dbus.Variant ? `${v.signature}:${JSON.stringify(v.value)}` : v);
+  const show = (_k: string, v: unknown) => (v instanceof Variant ? `${v.signature}:${JSON.stringify(v.value)}` : v);
   const bus = {
-    on() {}, disconnect() {}, export() {}, unexport() {},
-    async getProxyObject(_name: string, path: string) {
-      return { getInterface: (iface: string) => new Proxy({}, { get: (_t, method: string) => async (...args: unknown[]) => {
+    connection: { on() {} },
+    async close() {},
+    async export() { return { async remove() {} }; },
+    async getInterface(_service: string, path: string, iface: string) {
+      return new Proxy({}, { get: (_t, method: string) => method === "then" ? undefined : async (...args: unknown[]) => {
         const call = `${path} ${iface}.${method} ${JSON.stringify(args, show)}`;
         calls.push(call);
         const err = failOn?.(call);
         if (err) throw err;
         return method === "GetManagedObjects" ? objects : undefined;
-      } }) };
+      } });
     },
   };
-  return { bus: bus as unknown as dbus.MessageBus, calls };
+  return { bus: bus as unknown as MessageBus, calls };
 }
 const noTimer = { setTimer: () => 0, clearTimer: () => {} };
 const fakeHub = () => {
@@ -3954,7 +3957,9 @@ await test("SoloistRelay: backoff grows between dials while the relay is unreach
 
 
 const A2DP = "0000110b-0000-1000-8000-00805f9b34fb";
-const V = (signature: string, value: unknown) => new dbus.Variant(signature, value);
+const V = (signature: string, value: unknown) => new Variant(signature, value);
+// Server-side fixtures carry typed Variants (what a service sends); clients read them back as plain values.
+type Objs = Record<string, Record<string, Record<string, Variant>>>;
 const btDevice = (adapter: string, mac: string, o: { name?: string; paired?: boolean; connected?: boolean; uuids?: string[]; icon?: string; cod?: number }) => [
   `${adapter}/dev_${mac.replace(/:/g, "_")}`,
   {
@@ -3970,39 +3975,51 @@ const btDevice = (adapter: string, mac: string, o: { name?: string; paired?: boo
   },
 ] as const;
 
-class FakeObjectManager extends dbus.interface.Interface {
-  objects: Record<string, Record<string, Record<string, dbus.Variant>>> = {};
-  GetManagedObjects() { return this.objects; }
+// BlueZ publishes its whole tree through ObjectManager at "/". dbus-native answers ObjectManager itself
+// from what the service exported, which can't model a hand-edited fixture tree, so the fake answers
+// GetManagedObjects from `objects` ahead of the library.
+class FakeObjectManager {
+  objects: Objs = {};
+  serve(owner: MessageBus) {
+    owner.exportObjectManager("/"); // so introspection advertises the interface
+    const conn = owner.connection;
+    const original = conn.listeners("message") as ((m: Message) => void)[];
+    conn.removeAllListeners("message");
+    conn.on("message", (msg: Message) => {
+      if (msg.type === 1 && msg.interface === "org.freedesktop.DBus.ObjectManager" && msg.member === "GetManagedObjects") {
+        conn.message({ type: 2, serial: (owner as unknown as { nextSerial(): number }).nextSerial(), replySerial: msg.serial, destination: msg.sender, signature: "a{oa{sa{sv}}}", body: [this.objects] });
+        return;
+      }
+      for (const listener of original) listener(msg);
+    });
+  }
 }
-FakeObjectManager.configureMembers({
-  methods: { GetManagedObjects: { inSignature: "", outSignature: "a{oa{sa{sv}}}" } },
-});
 
 async function withDbus(
-  objects: Record<string, Record<string, Record<string, dbus.Variant>>> | null,
-  fn: (address: string, owner: dbus.MessageBus, mgr: FakeObjectManager) => Promise<void>,
+  objects: Objs | null,
+  fn: (address: string, owner: MessageBus, mgr: FakeObjectManager) => Promise<void>,
 ) {
   const daemon = spawn("dbus-daemon", ["--session", "--nofork", "--print-address"], { stdio: ["ignore", "pipe", "inherit"] });
   const address = await new Promise<string>((resolve, reject) => {
     daemon.once("error", reject);
     daemon.stdout!.once("data", (d) => resolve(String(d).trim()));
   });
-  let owner: dbus.MessageBus | undefined;
+  let owner: MessageBus | undefined;
   try {
-    const mgr = new FakeObjectManager("org.freedesktop.DBus.ObjectManager");
+    const mgr = new FakeObjectManager();
     if (objects) {
-      owner = dbus.sessionBus({ busAddress: address });
+      owner = sessionBus({ busAddress: address });
       mgr.objects = objects;
-      owner.export("/", mgr);
+      mgr.serve(owner);
       await owner.requestName("org.bluez", 0);
     }
-    await fn(address, owner as dbus.MessageBus, mgr);
+    await fn(address, owner as MessageBus, mgr);
   } finally {
-    owner?.disconnect();
+    await owner?.close();
     daemon.kill();
   }
 }
-const btConnect = (address: string) => () => dbus.sessionBus({ busAddress: address });
+const btConnect = (address: string) => () => sessionBus({ busAddress: address });
 const ADAPTER = (path: string) => [path, { "org.bluez.Adapter1": { Address: V("s", "00:11:22:33:44:55") } }] as const;
 
 await test("bluetooth: lists paired audio devices with connected state from BlueZ", async () => {
@@ -4037,7 +4054,7 @@ await test("bluetooth: no adapter or no BlueZ on the bus reads as unavailable wi
   await withDbus(null, async (addr) => {
     assert.deepEqual(await listBluetooth(btConnect(addr)), { available: false, devices: [] }, "org.bluez absent from the bus");
   });
-  const dead = () => dbus.sessionBus({ busAddress: "unix:path=/nonexistent/encore-test-bus" });
+  const dead = () => sessionBus({ busAddress: "unix:path=/nonexistent/encore-test-bus" });
   assert.deepEqual(await listBluetooth(dead), { available: false, devices: [] }, "no bus at all");
 });
 
@@ -4054,31 +4071,39 @@ await test("bluetooth: only the default adapter's devices are listed", async () 
   });
 });
 
-class FakeDevice1 extends dbus.interface.Interface {
+// dbus-native answers a failed handler with the thrown error's `dbusName`.
+const bluezFail = (dbusName: string, message: string) => Object.assign(new Error(message), { dbusName });
+
+class FakeDevice1 {
   calls = 0;
-  constructor(private failures: number, private onConnected: () => void) { super("org.bluez.Device1"); }
-  Connect() {
-    this.calls++;
-    if (this.calls <= this.failures) throw new dbus.DBusError("org.bluez.Error.Failed", this.failMessage);
-    this.onConnected();
-  }
-  Disconnect() { this.onDisconnected(); }
   onDisconnected = () => {};
   failMessage = "Host is down";
+  constructor(private failures: number, private onConnected: () => void) {}
+  readonly iface = defineInterface({
+    name: "org.bluez.Device1",
+    methods: {
+      Connect: { handler: () => {
+        this.calls++;
+        if (this.calls <= this.failures) throw bluezFail("org.bluez.Error.Failed", this.failMessage);
+        this.onConnected();
+        return null;
+      } },
+      Disconnect: { handler: () => { this.onDisconnected(); return null; } },
+    },
+  });
 }
-FakeDevice1.configureMembers({ methods: { Connect: { inSignature: "", outSignature: "" }, Disconnect: { inSignature: "", outSignature: "" } } });
 
 const SPEAKER = "4C:87:5D:12:A0:3F";
 const SPEAKER_NODE = "bluez_output.4C_87_5D_12_A0_3F.1";
 
 async function withSpeaker(failures: number, fn: (addr: string, dev: FakeDevice1, cfgFor: (outs: string[]) => ReturnType<typeof defaultConfig>) => Promise<void>) {
   const [path, ifaces] = btDevice("/org/bluez/hci0", SPEAKER, { name: "JBL Flip 6" });
-  const objs: Record<string, Record<string, Record<string, dbus.Variant>>> = Object.fromEntries([ADAPTER("/org/bluez/hci0")]);
-  objs[path] = ifaces as unknown as Record<string, Record<string, dbus.Variant>>;
+  const objs: Objs = Object.fromEntries([ADAPTER("/org/bluez/hci0")]);
+  objs[path] = ifaces as unknown as Objs[string];
   await withDbus(objs, async (addr, owner) => {
     const dev = new FakeDevice1(failures, () => { objs[path]["org.bluez.Device1"].Connected = V("b", true); });
     dev.onDisconnected = () => { objs[path]["org.bluez.Device1"].Connected = V("b", false); };
-    owner.export(path, dev);
+    await owner.export(path, dev.iface);
     await fn(addr, dev, (outs) => { const c = defaultConfig(); c.audio.outputs = outs; return c; });
   });
 }
@@ -4272,51 +4297,44 @@ await test("GET /api/bluetooth requires a Web Session", async () => {
   });
 });
 
-type Objs = Record<string, Record<string, Record<string, dbus.Variant>>>;
-const authFail = (type: string) => new dbus.DBusError(type, "denied");
+const authFail = (type: string) => bluezFail(type, "denied");
 
-class FakeAdapter extends dbus.interface.Interface {
+class FakeAdapter {
   calls: string[] = [];
   Powered = false;
   Discovering = false;
-  constructor(private objects: Objs, private path: string) { super("org.bluez.Adapter1"); }
-  SetDiscoveryFilter(filter: Record<string, dbus.Variant>) { this.calls.push(`SetDiscoveryFilter ${filter.Transport?.value}`); }
-  StartDiscovery() { this.calls.push("StartDiscovery"); this.Discovering = true; }
-  StopDiscovery() { this.calls.push("StopDiscovery"); this.Discovering = false; }
-  RemoveDevice(device: string) { this.calls.push(`RemoveDevice ${device}`); delete this.objects[device]; }
+  constructor(private objects: Objs, _path: string) {}
+  readonly iface = defineInterface({
+    name: "org.bluez.Adapter1",
+    properties: {
+      Powered: { type: "b", get: () => this.Powered, set: (v) => { this.Powered = v as boolean; } },
+      Discovering: { type: "b", access: "read", get: () => this.Discovering },
+    },
+    methods: {
+      SetDiscoveryFilter: { in: { filter: "a{sv}" }, handler: ({ filter }) => { this.calls.push(`SetDiscoveryFilter ${variantValue(filter.Transport)}`); return null; } },
+      StartDiscovery: { handler: () => { this.calls.push("StartDiscovery"); this.Discovering = true; return null; } },
+      StopDiscovery: { handler: () => { this.calls.push("StopDiscovery"); this.Discovering = false; return null; } },
+      RemoveDevice: { in: { device: "o" }, handler: ({ device }) => { this.calls.push(`RemoveDevice ${device}`); delete this.objects[device]; return null; } },
+    },
+  });
 }
-FakeAdapter.configureMembers({
-  properties: {
-    Powered: { signature: "b", access: dbus.interface.ACCESS_READWRITE },
-    Discovering: { signature: "b", access: dbus.interface.ACCESS_READ },
-  },
-  methods: {
-    SetDiscoveryFilter: { inSignature: "a{sv}", outSignature: "" },
-    StartDiscovery: { inSignature: "", outSignature: "" },
-    StopDiscovery: { inSignature: "", outSignature: "" },
-    RemoveDevice: { inSignature: "o", outSignature: "" },
-  },
-});
 
-class FakeDevice extends dbus.interface.Interface {
+class FakeDevice {
   calls: string[] = [];
   Trusted = false;
   pairError: string | null = null;
   connectError: string | null = null;
   pairDelayMs = 0;
   agentCall: "RequestPinCode" | "RequestPasskey" | "RequestConfirmation" | null = null;
-  agentVia: { connect: () => dbus.MessageBus; sender: () => string } | null = null;
+  agentVia: { connect: () => MessageBus; sender: () => string } | null = null;
   agentResult: unknown;
   agentError = "";
   get Alias() { return String(this.props().Alias.value); }
   private abortPair: (() => void) | null = null;
-  constructor(private objects: Objs, private path: string) { super("org.bluez.Device1"); }
-  CancelPairing() {
-    this.calls.push("CancelPairing");
-    this.abortPair?.();
-  }
+  onCancelPairing = () => { this.abortPair?.(); };
+  constructor(private objects: Objs, private path: string) {}
   private props() { return this.objects[this.path]["org.bluez.Device1"]; }
-  async Pair() {
+  private async pair(): Promise<null> {
     this.calls.push("Pair");
     if (this.pairDelayMs) {
       await new Promise<void>((resolve, reject) => {
@@ -4328,48 +4346,49 @@ class FakeDevice extends dbus.interface.Interface {
     if (this.agentCall && this.agentVia) {
       const bus = this.agentVia.connect();
       try {
-        const agent = (await bus.getProxyObject(this.agentVia.sender(), AGENT_PATH)).getInterface("org.bluez.Agent1");
+        const agent = await bus.getInterface(this.agentVia.sender(), AGENT_PATH, "org.bluez.Agent1");
         this.agentResult = await agent[this.agentCall](...(this.agentCall === "RequestConfirmation" ? [this.path, 123456] : [this.path]));
       } catch (e) {
-        this.agentError = (e as { type: string }).type;
+        this.agentError = (e as { dbusName: string }).dbusName;
         throw authFail(this.agentError.endsWith("Canceled") ? "org.bluez.Error.AuthenticationCanceled" : "org.bluez.Error.AuthenticationRejected");
       } finally {
-        bus.disconnect();
+        await bus.close();
       }
     }
     if (this.pairError) throw authFail(this.pairError);
     this.props().Paired = V("b", true);
+    return null;
   }
-  Connect() {
-    this.calls.push(`Connect trusted=${this.Trusted}`);
-    if (this.connectError) throw authFail(this.connectError);
-    this.props().Connected = V("b", true);
-  }
-  Disconnect() { this.calls.push("Disconnect"); this.props().Connected = V("b", false); }
+  readonly iface = defineInterface({
+    name: "org.bluez.Device1",
+    properties: {
+      Trusted: { type: "b", get: () => this.Trusted, set: (v) => { this.Trusted = v as boolean; } },
+      Alias: { type: "s", access: "read", get: () => this.Alias },
+    },
+    methods: {
+      Pair: { handler: () => this.pair() },
+      CancelPairing: { handler: () => { this.calls.push("CancelPairing"); this.onCancelPairing(); return null; } },
+      Connect: { handler: () => {
+        this.calls.push(`Connect trusted=${this.Trusted}`);
+        if (this.connectError) throw authFail(this.connectError);
+        this.props().Connected = V("b", true);
+        return null;
+      } },
+      Disconnect: { handler: () => { this.calls.push("Disconnect"); this.props().Connected = V("b", false); return null; } },
+    },
+  });
 }
-FakeDevice.configureMembers({
-  properties: {
-    Trusted: { signature: "b", access: dbus.interface.ACCESS_READWRITE },
-    Alias: { signature: "s", access: dbus.interface.ACCESS_READ },
-  },
-  methods: {
-    Pair: { inSignature: "", outSignature: "" },
-    CancelPairing: { inSignature: "", outSignature: "" },
-    Connect: { inSignature: "", outSignature: "" },
-    Disconnect: { inSignature: "", outSignature: "" },
-  },
-});
 
 const HCI0 = "/org/bluez/hci0";
 const devPath = (mac: string) => `${HCI0}/dev_${mac.replace(/:/g, "_")}`;
-function exportAdapter(owner: dbus.MessageBus, objs: Objs): FakeAdapter {
+async function exportAdapter(owner: MessageBus, objs: Objs): Promise<FakeAdapter> {
   const a = new FakeAdapter(objs, HCI0);
-  owner.export(HCI0, a);
+  await owner.export(HCI0, a.iface);
   return a;
 }
-function exportDevice(owner: dbus.MessageBus, objs: Objs, mac: string): FakeDevice {
+async function exportDevice(owner: MessageBus, objs: Objs, mac: string): Promise<FakeDevice> {
   const d = new FakeDevice(objs, devPath(mac));
-  owner.export(devPath(mac), d);
+  await owner.export(devPath(mac), d.iface);
   return d;
 }
 const waitScanDone = async (c: ReturnType<typeof btConnect>) => {
@@ -4389,7 +4408,7 @@ await test("bluetooth scan: powers the adapter on, discovers classic devices for
     btDevice(HCI0, "F4:4E:FD:61:0B:92", { name: "Kitchen Speaker", connected: true }),
   ]);
   await withDbus(objs, async (addr, owner) => {
-    const adapter = exportAdapter(owner, objs);
+    const adapter = await exportAdapter(owner, objs);
     const c = btConnect(addr);
     const r = await startScan(c, 150);
     assert.equal(r.started, true);
@@ -4421,8 +4440,8 @@ await test("bluetooth scan: a failed start stops discovery, frees the scan and r
 await test("bluetooth pairing: Pair, Trusted, then Connect, with the sink path taken by the device", async () => {
   const objs: Objs = Object.fromEntries([ADAPTER(HCI0), btDevice(HCI0, SPEAKER, { name: "JBL Flip 6", paired: false })]);
   await withDbus(objs, async (addr, owner) => {
-    exportAdapter(owner, objs);
-    const dev = exportDevice(owner, objs, SPEAKER);
+    await exportAdapter(owner, objs);
+    const dev = await exportDevice(owner, objs, SPEAKER);
     await pairBluetooth(SPEAKER.toLowerCase(), btConnect(addr));
     assert.deepEqual(dev.calls, ["Pair", "Connect trusted=true"]);
     assert.equal(dev.Trusted, true);
@@ -4435,8 +4454,8 @@ await test("bluetooth pairing: Pair, Trusted, then Connect, with the sink path t
 await test("bluetooth pairing: the paired speaker's bluez_output sink is flagged Bluetooth and selectable in both modes", async () => {
   const objs: Objs = Object.fromEntries([ADAPTER(HCI0), btDevice(HCI0, SPEAKER, { name: "JBL Flip 6", paired: false })]);
   await withDbus(objs, async (addr, owner) => {
-    exportAdapter(owner, objs);
-    const dev = exportDevice(owner, objs, SPEAKER);
+    await exportAdapter(owner, objs);
+    const dev = await exportDevice(owner, objs, SPEAKER);
     await pairBluetooth(SPEAKER.toLowerCase(), btConnect(addr));
     assert.deepEqual(dev.calls, ["Pair", "Connect trusted=true"]);
     assert.equal(dev.Trusted, true);
@@ -4456,8 +4475,8 @@ await test("bluetooth pairing: the paired speaker's bluez_output sink is flagged
 await test("bluetooth pairing: a second concurrent Bluetooth Pairing is refused, and the lock is released afterwards", async () => {
   const objs: Objs = Object.fromEntries([ADAPTER(HCI0), btDevice(HCI0, SPEAKER, { name: "JBL Flip 6", paired: false })]);
   await withDbus(objs, async (addr, owner) => {
-    exportAdapter(owner, objs);
-    const dev = exportDevice(owner, objs, SPEAKER);
+    await exportAdapter(owner, objs);
+    const dev = await exportDevice(owner, objs, SPEAKER);
     dev.pairDelayMs = 200;
     const first = pairBluetooth(SPEAKER, btConnect(addr));
     await assert.rejects(pairBluetooth(SPEAKER, btConnect(addr)), (e: BluetoothError) => e.kind === "busy" && /already in progress/.test(e.message));
@@ -4471,8 +4490,8 @@ await test("bluetooth pairing: a second concurrent Bluetooth Pairing is refused,
 await test("bluetooth pairing: cancelling a pending Pair calls CancelPairing, fails as cancelled, removes the device and frees the lock", async () => {
   const objs: Objs = Object.fromEntries([ADAPTER(HCI0), btDevice(HCI0, SPEAKER, { name: "JBL Flip 6", paired: false })]);
   await withDbus(objs, async (addr, owner) => {
-    const adapter = exportAdapter(owner, objs);
-    const dev = exportDevice(owner, objs, SPEAKER);
+    const adapter = await exportAdapter(owner, objs);
+    const dev = await exportDevice(owner, objs, SPEAKER);
     dev.pairDelayMs = 5000;
     const first = pairBluetooth(SPEAKER, btConnect(addr));
     const outcome = assert.rejects(first, (e: BluetoothError) => e.kind === "cancelled" && e.message === "Bluetooth Pairing was cancelled");
@@ -4491,9 +4510,9 @@ await test("bluetooth pairing: cancelling a pending Pair calls CancelPairing, fa
 await test("bluetooth pairing: a cancel that lands while Pair still succeeds unpairs the device and fails as cancelled", async () => {
   const objs: Objs = Object.fromEntries([ADAPTER(HCI0), btDevice(HCI0, SPEAKER, { name: "JBL Flip 6", paired: false })]);
   await withDbus(objs, async (addr, owner) => {
-    const adapter = exportAdapter(owner, objs);
-    const dev = exportDevice(owner, objs, SPEAKER);
-    dev.CancelPairing = () => { dev.calls.push("CancelPairing"); };
+    const adapter = await exportAdapter(owner, objs);
+    const dev = await exportDevice(owner, objs, SPEAKER);
+    dev.onCancelPairing = () => {};
     dev.pairDelayMs = 300;
     const first = pairBluetooth(SPEAKER, btConnect(addr));
     const outcome = assert.rejects(first, (e: BluetoothError) => e.kind === "cancelled");
@@ -4508,8 +4527,8 @@ await test("bluetooth pairing: a cancel that lands while Pair still succeeds unp
 await test("bluetooth pairing: ends a running scan through the scan's own connection before Pair", async () => {
   const objs: Objs = Object.fromEntries([ADAPTER(HCI0), btDevice(HCI0, SPEAKER, { name: "JBL Flip 6", paired: false })]);
   await withDbus(objs, async (addr, owner) => {
-    const adapter = exportAdapter(owner, objs);
-    const dev = exportDevice(owner, objs, SPEAKER);
+    const adapter = await exportAdapter(owner, objs);
+    const dev = await exportDevice(owner, objs, SPEAKER);
     const c = btConnect(addr);
     await startScan(c, 60_000);
     await pairBluetooth(SPEAKER, c);
@@ -4523,8 +4542,8 @@ await test("bluetooth pairing: ends a running scan through the scan's own connec
 await test("bluetooth pairing: a Connect failure after a successful Pair keeps the pairing", async () => {
   const objs: Objs = Object.fromEntries([ADAPTER(HCI0), btDevice(HCI0, SPEAKER, { name: "Old Speaker", paired: false })]);
   await withDbus(objs, async (addr, owner) => {
-    const adapter = exportAdapter(owner, objs);
-    const dev = exportDevice(owner, objs, SPEAKER);
+    const adapter = await exportAdapter(owner, objs);
+    const dev = await exportDevice(owner, objs, SPEAKER);
     dev.connectError = "org.bluez.Error.Failed";
     await assert.rejects(pairBluetooth(SPEAKER, btConnect(addr)));
     assert.ok(!adapter.calls.some((c) => c.startsWith("RemoveDevice")));
@@ -4541,8 +4560,8 @@ await test("bluetooth pairing: auth failures map to clear errors and the device 
   for (const [type, kind, message] of cases) {
     const objs: Objs = Object.fromEntries([ADAPTER(HCI0), btDevice(HCI0, SPEAKER, { name: "Old Speaker", paired: false })]);
     await withDbus(objs, async (addr, owner) => {
-      const adapter = exportAdapter(owner, objs);
-      const dev = exportDevice(owner, objs, SPEAKER);
+      const adapter = await exportAdapter(owner, objs);
+      const dev = await exportDevice(owner, objs, SPEAKER);
       dev.pairError = type;
       await assert.rejects(pairBluetooth(SPEAKER, btConnect(addr)), (e: BluetoothError) => e.kind === kind && e.message === message);
       assert.deepEqual(adapter.calls, [`RemoveDevice ${devPath(SPEAKER)}`], type);
@@ -4584,18 +4603,11 @@ async function withPairingPrompts(
   const objs: Objs = Object.fromEntries([ADAPTER(HCI0), btDevice(HCI0, SPEAKER, { name: "JBL Flip 6", paired: false })]);
   try {
     await withDbus(objs, async (addr, owner) => {
-      const adapter = exportAdapter(owner, objs);
-      const dev = exportDevice(owner, objs, SPEAKER);
+      const adapter = await exportAdapter(owner, objs);
+      const dev = await exportDevice(owner, objs, SPEAKER);
       const amLog: string[] = [];
       let sender = "";
-      owner.addMethodHandler((msg: dbus.Message) => {
-        if (msg.interface === "org.bluez.AgentManager1") {
-          sender = msg.sender;
-          amLog.push(`${msg.member} ${(msg.body as unknown[]).join(" ")}`);
-        }
-        return null;
-      });
-      owner.export("/org/bluez", new FakeAgentManager());
+      await owner.export("/org/bluez", fakeAgentManager(amLog, (s) => { sender = s; }));
       dev.agentVia = { connect: btConnect(addr), sender: () => sender };
       let seen = 0;
       await fn({
@@ -4622,19 +4634,22 @@ async function withPairingPrompts(
   }
 }
 
-class FakeAgentManager extends dbus.interface.Interface {
-  constructor() { super("org.bluez.AgentManager1"); }
-  RegisterAgent() {}
-  UnregisterAgent() {}
-  RequestDefaultAgent() {}
+// Logs each call as "<Member> <args…>" and remembers who called, so the fake Device1 can call the agent back.
+function fakeAgentManager(log: string[], onCaller: (sender: string) => void) {
+  const record = (member: string, args: unknown[], sender: string | undefined) => {
+    if (sender) onCaller(sender);
+    log.push(`${member} ${args.join(" ")}`);
+    return null;
+  };
+  return defineInterface({
+    name: "org.bluez.AgentManager1",
+    methods: {
+      RegisterAgent: { in: { agent: "o", capability: "s" }, handler: ({ agent, capability }, c) => record("RegisterAgent", [agent, capability], c.sender) },
+      UnregisterAgent: { in: { agent: "o" }, handler: ({ agent }, c) => record("UnregisterAgent", [agent], c.sender) },
+      RequestDefaultAgent: { in: { agent: "o" }, handler: ({ agent }, c) => record("RequestDefaultAgent", [agent], c.sender) },
+    },
+  });
 }
-FakeAgentManager.configureMembers({
-  methods: {
-    RegisterAgent: { inSignature: "os", outSignature: "" },
-    UnregisterAgent: { inSignature: "o", outSignature: "" },
-    RequestDefaultAgent: { inSignature: "o", outSignature: "" },
-  },
-});
 
 const REGISTERED = [
   `RegisterAgent ${AGENT_PATH} KeyboardDisplay`,
@@ -4647,7 +4662,7 @@ await test("bluetooth agent: PIN, passkey and confirm prompts reach only the ini
     const cases: [NonNullable<FakeDevice["agentCall"]>, string, string | boolean, unknown][] = [
       ["RequestPinCode", "pin", "0000", "0000"],
       ["RequestPasskey", "passkey", "042", 42],
-      ["RequestConfirmation", "confirm", true, null],
+      ["RequestConfirmation", "confirm", true, undefined],
     ];
     for (const [call, kind, answer, expected] of cases) {
       t.reset();
@@ -4738,8 +4753,8 @@ await test("bluetooth agent: Just Works pairing sends no prompt but still regist
 await test("bluetooth pairing: other failures are reported, and an already-paired device is kept", async () => {
   const objs: Objs = Object.fromEntries([ADAPTER(HCI0), btDevice(HCI0, SPEAKER, { name: "JBL Flip 6", paired: true })]);
   await withDbus(objs, async (addr, owner) => {
-    const adapter = exportAdapter(owner, objs);
-    const dev = exportDevice(owner, objs, SPEAKER);
+    const adapter = await exportAdapter(owner, objs);
+    const dev = await exportDevice(owner, objs, SPEAKER);
     dev.connectError = "org.bluez.Error.Failed";
     await assert.rejects(pairBluetooth(SPEAKER, btConnect(addr)), (e: BluetoothError) => e.kind === "failed" && /Could not connect/.test(e.message));
     assert.deepEqual(dev.calls, ["Connect trusted=true"], "no Pair for an already-paired device");
@@ -4750,8 +4765,8 @@ await test("bluetooth pairing: other failures are reported, and an already-paire
 await test("bluetooth: connect, disconnect and forget act on the device; forget calls Adapter1.RemoveDevice", async () => {
   const objs: Objs = Object.fromEntries([ADAPTER(HCI0), btDevice(HCI0, SPEAKER, { name: "JBL Flip 6" })]);
   await withDbus(objs, async (addr, owner) => {
-    const adapter = exportAdapter(owner, objs);
-    const dev = exportDevice(owner, objs, SPEAKER);
+    const adapter = await exportAdapter(owner, objs);
+    const dev = await exportDevice(owner, objs, SPEAKER);
     const c = btConnect(addr);
     await connectBluetooth(SPEAKER, c);
     assert.equal((await listBluetooth(c)).devices[0].connected, true);
@@ -4814,8 +4829,8 @@ await test("/api/bluetooth scan and action routes require a Web Session and map 
     btDevice(HCI0, "F4:4E:FD:61:0B:92", { name: "Kitchen Speaker" }),
   ]);
   await withDbus(objs, async (addr, owner) => {
-    const adapter = exportAdapter(owner, objs);
-    const dev = exportDevice(owner, objs, SPEAKER);
+    const adapter = await exportAdapter(owner, objs);
+    const dev = await exportDevice(owner, objs, SPEAKER);
     exportDevice(owner, objs, "F4:4E:FD:61:0B:92");
     const prev = process.env.DBUS_SYSTEM_BUS_ADDRESS;
     process.env.DBUS_SYSTEM_BUS_ADDRESS = addr;
@@ -4862,7 +4877,7 @@ await test("/api/bluetooth scan and action routes require a Web Session and map 
     btDevice(HCI0, "F4:4E:FD:61:0B:92", { name: "Kitchen Speaker" }),
   ]);
   await withDbus(scanObjs, async (addr, owner) => {
-    const adapter = exportAdapter(owner, scanObjs);
+    const adapter = await exportAdapter(owner, scanObjs);
     const prev = process.env.DBUS_SYSTEM_BUS_ADDRESS;
     process.env.DBUS_SYSTEM_BUS_ADDRESS = addr;
     scanTiming.durationMs = 200;
