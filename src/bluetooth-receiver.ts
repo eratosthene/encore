@@ -6,7 +6,7 @@
 // discoverable and pairable and a permissive pairing agent is registered; turning it off
 // undoes all of that and drops every phone, so a phone can never reconnect on its own.
 
-import dbus from "dbus-next";
+import { Variant, defineInterface, type MessageBus } from "dbus-native";
 import {
   BluetoothError,
   displayName,
@@ -75,7 +75,7 @@ export interface ReceiverSnapshot {
 }
 
 function str(p: Props, key: string): string {
-  const v = p[key]?.value;
+  const v = p[key];
   return typeof v === "string" ? v : "";
 }
 
@@ -84,41 +84,41 @@ function ms(v: unknown): number | null {
 }
 
 export function parsePlayer(path: string, p: Props): PlayerState {
-  // Track is an a{sv}; dbus-next hands its values back as nested Variants.
-  const raw = (p.Track?.value ?? {}) as Record<string, dbus.Variant>;
-  const title = String(raw.Title?.value ?? "");
-  const artist = String(raw.Artist?.value ?? "");
-  const album = String(raw.Album?.value ?? "");
-  const durationMs = ms(raw.Duration?.value) ?? 0;
+  // Track is an a{sv}; dbus-native hands it back as a plain object of plain values.
+  const raw = (p.Track ?? {}) as Record<string, unknown>;
+  const title = String(raw.Title ?? "");
+  const artist = String(raw.Artist ?? "");
+  const album = String(raw.Album ?? "");
+  const durationMs = ms(raw.Duration) ?? 0;
   const track = title || artist || album ? { title, artist, album, durationMs } : null;
-  return { path, status: str(p, "Status"), track, positionMs: ms(p.Position?.value) };
+  return { path, status: str(p, "Status"), track, positionMs: ms(p.Position) };
 }
 
 export function parseReceiver(objects: Managed): ReceiverSnapshot {
   const adapter = lowestIndexAdapter(objects);
   if (!adapter) return { adapter: null, powered: false, phones: [] };
-  const powered = objects[adapter]["org.bluez.Adapter1"]?.Powered?.value === true;
+  const powered = objects[adapter]["org.bluez.Adapter1"]?.Powered === true;
   const phones: PhoneState[] = [];
   for (const [path, ifaces] of Object.entries(objects)) {
     const d = ifaces["org.bluez.Device1"];
     if (!d || !path.startsWith(`${adapter}/`)) continue;
-    if (d.Paired?.value !== true || !uuidsOf(d).includes(A2DP_SOURCE_UUID)) continue;
+    if (d.Paired !== true || !uuidsOf(d).includes(A2DP_SOURCE_UUID)) continue;
     let streaming = false;
     let player: PlayerState | null = null;
     for (const [sub, subIfaces] of Object.entries(objects)) {
       if (!sub.startsWith(`${path}/`)) continue;
-      if (subIfaces["org.bluez.MediaTransport1"]?.State?.value === "active") streaming = true;
+      if (subIfaces["org.bluez.MediaTransport1"]?.State === "active") streaming = true;
       const mp = subIfaces["org.bluez.MediaPlayer1"];
       if (mp && !player) player = parsePlayer(sub, mp);
     }
-    const address = String(d.Address?.value ?? "");
+    const address = String(d.Address ?? "");
     phones.push({
       path,
       address,
       name: displayName(d) || address,
-      connected: d.Connected?.value === true,
+      connected: d.Connected === true,
       streaming,
-      trusted: d.Trusted?.value === true,
+      trusted: d.Trusted === true,
       player,
     });
   }
@@ -183,38 +183,33 @@ export function serviceAllowed(uuid: string): boolean {
 
 // Registered only while the receiver is on. NoInputNoOutput makes the phone use Just Works
 // pairing, so nobody has to compare a passkey: being on is the user's consent to pair.
-class ReceiverAgent extends dbus.interface.Interface {
-  constructor() {
-    super("org.bluez.Agent1");
-  }
-  Release() {}
-  Cancel() {}
-  RequestPinCode(): string { return "0000"; }
-  RequestPasskey(): number { return 0; }
-  RequestConfirmation() {}
-  DisplayPinCode() {}
-  DisplayPasskey() {}
-  RequestAuthorization() {}
-  AuthorizeService(_device: string, uuid: string) {
-    if (!serviceAllowed(uuid)) {
-      log.warn("refusing service %s for %s", uuid, _device);
-      throw new dbus.DBusError("org.bluez.Error.Rejected", "Service not allowed");
-    }
-  }
+function receiverAgentInterface() {
+  const noReply = () => null;
+  return defineInterface({
+    name: "org.bluez.Agent1",
+    methods: {
+      Release: { handler: noReply },
+      Cancel: { handler: noReply },
+      RequestPinCode: { in: { device: "o" }, out: { pin: "s" }, handler: () => "0000" },
+      RequestPasskey: { in: { device: "o" }, out: { passkey: "u" }, handler: () => 0 },
+      RequestConfirmation: { in: { device: "o", passkey: "u" }, handler: noReply },
+      DisplayPinCode: { in: { device: "o", pincode: "s" }, handler: noReply },
+      DisplayPasskey: { in: { device: "o", passkey: "u", entered: "q" }, handler: noReply },
+      RequestAuthorization: { in: { device: "o" }, handler: noReply },
+      AuthorizeService: {
+        in: { device: "o", uuid: "s" },
+        handler: ({ device, uuid }) => {
+          if (!serviceAllowed(uuid)) {
+            log.warn("refusing service %s for %s", uuid, device);
+            // dbus-native replies to a failed handler with the thrown error's `dbusName`.
+            throw Object.assign(new Error("Service not allowed"), { dbusName: "org.bluez.Error.Rejected" });
+          }
+          return null;
+        },
+      },
+    },
+  });
 }
-ReceiverAgent.configureMembers({
-  methods: {
-    Release: { inSignature: "", outSignature: "" },
-    Cancel: { inSignature: "", outSignature: "" },
-    RequestPinCode: { inSignature: "o", outSignature: "s" },
-    RequestPasskey: { inSignature: "o", outSignature: "u" },
-    RequestConfirmation: { inSignature: "ou", outSignature: "" },
-    DisplayPinCode: { inSignature: "os", outSignature: "" },
-    DisplayPasskey: { inSignature: "ouq", outSignature: "" },
-    RequestAuthorization: { inSignature: "o", outSignature: "" },
-    AuthorizeService: { inSignature: "os", outSignature: "" },
-  },
-});
 
 // ---------- the controller ----------
 
@@ -256,6 +251,11 @@ export function receiverName(deviceName: string): string {
   return base ? `${base}-bt` : "";
 }
 
+// close() is async in dbus-native; callers only need the connection torn down, not to wait for it.
+function closeBus(b: MessageBus): void {
+  try { b.close().catch(() => {}); } catch {}
+}
+
 function withTimeout<T>(p: Promise<T>, ms = BLUEZ_TIMEOUT_MS): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("bluez timeout")), ms); });
@@ -275,8 +275,8 @@ export function startBluetoothReceiver(hub: ReceiverHub, opts: ReceiverOptions =
   let available = false;
   let error: string | null = null;
   let name = "";
-  let bus: dbus.MessageBus | null = null;
-  let agent: ReceiverAgent | null = null;
+  let bus: MessageBus | null = null;
+  let agent: { remove(): Promise<void> } | null = null;
   let snapshot: ReceiverSnapshot = { adapter: null, powered: false, phones: [] };
   let lastFrame: BluetoothReceiverFrame | null = null;
   let wasStreaming = false;
@@ -287,23 +287,23 @@ export function startBluetoothReceiver(hub: ReceiverHub, opts: ReceiverOptions =
   let inflight: Promise<void> | null = null;
   let stopped = false;
 
-  const getBus = (): dbus.MessageBus => {
+  const getBus = (): MessageBus => {
     if (!bus) {
       const b = connect();
-      b.on("error", () => { if (bus === b) { bus = null; agent = null; } try { b.disconnect(); } catch {} });
+      b.connection.on("error", () => { if (bus === b) { bus = null; agent = null; } closeBus(b); });
       bus = b;
     }
     return bus;
   };
 
-  const managed = async (b: dbus.MessageBus): Promise<Managed> => {
-    const root = await b.getProxyObject("org.bluez", "/");
-    return (await root.getInterface("org.freedesktop.DBus.ObjectManager").GetManagedObjects()) as Managed;
+  const managed = async (b: MessageBus): Promise<Managed> => {
+    const mgr = await b.getInterface("org.bluez", "/", "org.freedesktop.DBus.ObjectManager");
+    return (await mgr.GetManagedObjects()) as Managed;
   };
 
-  const setProp = async (b: dbus.MessageBus, path: string, iface: string, prop: string, sig: string, value: unknown) => {
-    const obj = await b.getProxyObject("org.bluez", path);
-    await obj.getInterface("org.freedesktop.DBus.Properties").Set(iface, prop, new dbus.Variant(sig, value));
+  const setProp = async (b: MessageBus, path: string, iface: string, prop: string, sig: string, value: unknown) => {
+    const props = await b.getInterface("org.bluez", path, "org.freedesktop.DBus.Properties");
+    await props.Set(iface, prop, new Variant(sig, value));
   };
 
   const publish = (force = false) => {
@@ -347,25 +347,29 @@ export function startBluetoothReceiver(hub: ReceiverHub, opts: ReceiverOptions =
     publish();
   })().finally(() => { inflight = null; }));
 
-  const registerAgent = async (b: dbus.MessageBus) => {
+  const registerAgent = async (b: MessageBus) => {
     if (agent) return;
-    const a = new ReceiverAgent();
-    b.export(RECEIVER_AGENT_PATH, a);
-    const mgr = (await b.getProxyObject("org.bluez", "/org/bluez")).getInterface("org.bluez.AgentManager1");
-    await mgr.RegisterAgent(RECEIVER_AGENT_PATH, "NoInputNoOutput");
-    await mgr.RequestDefaultAgent(RECEIVER_AGENT_PATH);
+    const a = await b.export(RECEIVER_AGENT_PATH, receiverAgentInterface());
+    const mgr = await b.getInterface("org.bluez", "/org/bluez", "org.bluez.AgentManager1");
+    try {
+      await mgr.RegisterAgent(RECEIVER_AGENT_PATH, "NoInputNoOutput");
+      await mgr.RequestDefaultAgent(RECEIVER_AGENT_PATH);
+    } catch (err) {
+      await a.remove().catch(() => {});
+      throw err;
+    }
     agent = a;
   };
 
-  const unregisterAgent = async (b: dbus.MessageBus) => {
+  const unregisterAgent = async (b: MessageBus) => {
     if (!agent) return;
     const a = agent;
     agent = null;
     try {
-      const mgr = (await b.getProxyObject("org.bluez", "/org/bluez")).getInterface("org.bluez.AgentManager1");
+      const mgr = await b.getInterface("org.bluez", "/org/bluez", "org.bluez.AgentManager1");
       await mgr.UnregisterAgent(RECEIVER_AGENT_PATH);
     } catch {}
-    try { b.unexport(RECEIVER_AGENT_PATH, a); } catch {}
+    try { await a.remove(); } catch {}
   };
 
   const enable = async () => {
@@ -406,7 +410,7 @@ export function startBluetoothReceiver(hub: ReceiverHub, opts: ReceiverOptions =
     for (const phone of snap.phones) {
       if (phone.trusted) await setProp(b, phone.path, "org.bluez.Device1", "Trusted", "b", false).catch(() => {});
       if (phone.connected) {
-        try { await (await b.getProxyObject("org.bluez", phone.path)).getInterface("org.bluez.Device1").Disconnect(); } catch {}
+        try { await (await b.getInterface("org.bluez", phone.path, "org.bluez.Device1")).Disconnect(); } catch {}
       }
     }
   };
@@ -452,8 +456,8 @@ export function startBluetoothReceiver(hub: ReceiverHub, opts: ReceiverOptions =
     const phone = activePhone(snapshot.phones);
     if (!phone?.player) throw new BluetoothError("not-found", "No phone is connected with a player to control");
     try {
-      const obj = await getBus().getProxyObject("org.bluez", phone.player.path);
-      await withTimeout(obj.getInterface("org.bluez.MediaPlayer1")[method]());
+      const player = await getBus().getInterface("org.bluez", phone.player.path, "org.bluez.MediaPlayer1");
+      await withTimeout(Promise.resolve(player[method]()));
     } catch (err) {
       throw new BluetoothError("failed", `The phone didn't respond: ${(err as Error).message}`);
     }
@@ -499,7 +503,7 @@ export function startBluetoothReceiver(hub: ReceiverHub, opts: ReceiverOptions =
       stopped = true;
       clearTimer(timer);
       if (enabled) void disable().catch(() => {});
-      try { bus?.disconnect(); } catch {}
+      if (bus) closeBus(bus);
       if (current === receiver) current = null;
     },
   };
